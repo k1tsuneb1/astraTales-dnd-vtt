@@ -18,8 +18,25 @@
     "typescript": "^7.1.2"
   },
   "dependencies": {
+    "dotenv": "^18.0.10",
     "fastify": "^5.12.10",
     "pg": "^8.23.1",
-    "socket.io": "^4.8.4"
-  }
+    "socket.io": "^4.8.4",
+    "zod": "^4.6.7"
+  },
+  "scripts": {
+  "dev:server": "tsx watch src/server/index.ts",
+  "dev:client": "npm --prefix client run dev",
+  "db:up": "docker compose up -d",
+  "db:down": "docker compose down",
+  "db:migrate": "tsx src/db/migrate.ts",
+  "db:smoke": "tsx src/db/smoke-test.ts",
+  "test": "tsx --test src/engine/*.test.ts",
+  "test:ws": "tsx src/server/test-client.ts",
+  "typecheck:server": "tsc --noEmit",
+  "typecheck:client": "npm --prefix client run typecheck",
+  "typecheck": "npm run typecheck:server && npm run typecheck:client",
+  "build:client": "npm --prefix client run build",
+  "check": "npm run typecheck && npm test"
+}
 }

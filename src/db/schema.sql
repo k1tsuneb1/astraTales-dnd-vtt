@@ -98,3 +98,9 @@ CREATE INDEX IF NOT EXISTS idx_actors_campaign ON actors (campaign_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_scene ON tokens (scene_id);
 CREATE INDEX IF NOT EXISTS idx_log_campaign_created ON combat_log (campaign_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_combatants_combat ON combatants (combat_id);
+
+-- Привязка токена на карте к участнику трекера боя (ON DELETE SET NULL снимет привязку при очистке/удалении из боя)
+ALTER TABLE tokens
+  ADD COLUMN IF NOT EXISTS combatant_id UUID REFERENCES combatants(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_tokens_combatant ON tokens (combatant_id);

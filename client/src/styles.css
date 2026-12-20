@@ -100,3 +100,137 @@ input[type="text"] {
 .num-input { width: 62px; }
 .mini-field { display: grid; gap: 2px; font-size: 12px; color: #9aa3bd; }
 .add-form { border-top: 1px solid #262b3b; padding-top: 12px; display: grid; gap: 8px; }
+
+.sheet-layout { display: grid; grid-template-columns: 270px 1fr; gap: 16px; align-items: start; }
+@media (max-width: 880px) { .sheet-layout { grid-template-columns: 1fr; } }
+
+.sheet-sidebar, .sheet-main, .sheet-sections { display: grid; gap: 12px; }
+.actor-list { display: grid; gap: 8px; max-height: 620px; overflow-y: auto; }
+.actor-item {
+  width: 100%; text-align: left; background: #12151f; color: #e6e9f2;
+  border: 1px solid #262b3b; border-radius: 10px; padding: 10px; display: grid; gap: 4px;
+}
+.actor-item--active { border-color: #6366f1; background: #1a1b2e; }
+
+.sheet-portrait { width: 52px; height: 52px; border-radius: 50%; object-fit: cover; border: 2px solid #3b5bfd; }
+.sheet-subbox { background: #12151f; border: 1px solid #262b3b; border-radius: 10px; padding: 12px; }
+.sheet-grid-top { display: grid; grid-template-columns: 1.6fr repeat(4, minmax(76px, 1fr)); gap: 8px; }
+@media (max-width: 720px) { .sheet-grid-top { grid-template-columns: repeat(2, 1fr); } }
+
+.abilities-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+@media (max-width: 720px) { .abilities-grid { grid-template-columns: repeat(3, 1fr); } }
+.ability-box {
+  background: #12151f; border: 1px solid #262b3b; border-radius: 10px;
+  padding: 8px; display: grid; justify-items: center; gap: 6px;
+}
+
+.skills-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px 12px; }
+@media (max-width: 820px) { .skills-grid { grid-template-columns: repeat(2, 1fr); } }
+.skill-row { display: flex; align-items: center; gap: 6px; }
+.skill-name { flex: 1; font-size: 13px; }
+.prof-dot { background: transparent; color: #a5b4fc; padding: 2px 4px; font-size: 14px; }
+.skill-roll { background: transparent; color: #c7cde0; padding: 2px 4px; font-size: 12px; }
+
+.slots-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
+.slot-box { background: #181b25; border: 1px solid #2a2f40; border-radius: 8px; padding: 6px 8px; display: grid; gap: 4px; }
+.attack-row { background: #181b25; border-radius: 8px; padding: 6px 8px; }
+.notes-area {
+  background: #10131b; color: #e6e9f2; border: 1px solid #30364a;
+  border-radius: 8px; padding: 8px 10px; font: inherit; resize: vertical;
+}
+.status-ok { color: #4ade80; font-size: 13px; margin: 0; }
+
+/* Полноэкранный каркас VTT */
+.vtt-root {
+  position: fixed; inset: 0; overflow: hidden; background: #090b10;
+}
+.map-stage {
+  position: absolute; inset: 0; touch-action: none; user-select: none;
+}
+.map-tool--select { cursor: grab; }
+.map-tool--ruler, .map-tool--fog-hide, .map-tool--fog-reveal { cursor: crosshair; }
+.map-tool--ping { cursor: pointer; }
+.map-empty {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: #8c95b0; pointer-events: none; padding: 24px; text-align: center;
+}
+
+/* Плавающие верхняя и боковая панели */
+.top-bar {
+  position: fixed; top: 10px; left: 10px; right: 10px; z-index: 90;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px; border-radius: 12px;
+  background: rgba(20, 24, 34, 0.88); backdrop-filter: blur(8px);
+  border: 1px solid #2d3449;
+}
+.map-toolbar {
+  position: fixed; top: 68px; left: 10px; z-index: 85;
+  display: grid; gap: 6px; padding: 8px; border-radius: 12px;
+  background: rgba(20, 24, 34, 0.88); backdrop-filter: blur(8px);
+  border: 1px solid #2d3449;
+}
+.conn-banner {
+  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+  z-index: 95; background: #2c1414; border: 1px solid #991b1b;
+  border-radius: 10px; padding: 8px 14px;
+}
+
+/* Слой плавающих окон — сам не перехватывает клики по карте */
+.overlay-layer { position: fixed; inset: 0; pointer-events: none; z-index: 20; }
+.floating-panel {
+  position: fixed; flex-direction: column; pointer-events: auto;
+  background: rgba(22, 26, 37, 0.94); backdrop-filter: blur(10px);
+  border: 1px solid #323a52; border-radius: 12px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55); overflow: hidden;
+}
+.floating-panel-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 12px; background: #1d2232; border-bottom: 1px solid #2f364b;
+  cursor: move; user-select: none; flex-shrink: 0;
+}
+.floating-panel-body { padding: 12px; overflow-y: auto; flex: 1; }
+
+/* Убираем двойные рамки у карточек внутри плавающих окон */
+.floating-panel-body .tracker,
+.floating-panel-body .sheet-sidebar,
+.floating-panel-body .sheet-main {
+  background: transparent; border: none; padding: 0;
+}
+.floating-panel-body .sheet-layout { grid-template-columns: 200px 1fr; }
+@media (max-width: 720px) {
+  .floating-panel-body .sheet-layout { grid-template-columns: 1fr; }
+}
+.log--compact { height: 340px; }
+.form-inputs--compact { grid-template-columns: 1fr 110px auto; }
+
+.token-list-row {
+  padding: 6px 8px; border-radius: 8px; background: #12151f;
+  border: 1px solid #262b3b; cursor: pointer;
+}
+.token-list-row--active { border-color: #8b5cf6; background: #1c1a30; }
+.token-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
+
+/* Ручки растягивания плавающих окон */
+.resize-handle { position: absolute; z-index: 5; touch-action: none; }
+.resize-handle--e { top: 40px; right: 0; bottom: 14px; width: 6px; cursor: ew-resize; }
+.resize-handle--s { left: 10px; right: 14px; bottom: 0; height: 6px; cursor: ns-resize; }
+.resize-handle--se {
+  right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, #64748b 50%, #64748b 62%, transparent 62%, transparent 74%, #64748b 74%);
+  opacity: 0.7;
+}
+.resize-handle--se:hover { opacity: 1; }
+
+/* Нормальная ширина инпутов и гибкая высота лога в окне чата */
+.chat-panel { display: flex; flex-direction: column; gap: 12px; height: 100%; min-height: 0; }
+.log--compact { flex: 1; min-height: 160px; height: auto; overflow-y: auto; }
+.form-inputs--compact {
+  display: grid; grid-template-columns: minmax(0, 1fr) 104px auto; gap: 8px;
+}
+.form-inputs--compact input { min-width: 0; }
+
+/* Подсветка карточки участника, чей токен выбран на карте */
+.combatant--token-selected {
+  border-color: #a78bfa;
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.5);
+}

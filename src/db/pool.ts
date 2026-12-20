@@ -1,9 +1,9 @@
 import pg from "pg";
+// Импорт env гарантирует, что .env уже прочитан и проверен
+import { env } from "../config/env";
 
 const { Pool } = pg;
 
 export const pool = new Pool({
-  connectionString:
-    process.env.DATABASE_URL ??
-    "postgresql://vtt:vtt_dev_pass@localhost:5432/dnd_vtt",
+  connectionString: env.DATABASE_URL,
 });

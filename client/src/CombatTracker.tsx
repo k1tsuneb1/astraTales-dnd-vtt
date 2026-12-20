@@ -11,6 +11,7 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from "../../src/types/events";
+import type { TokenView } from "../../src/types/map";
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -19,6 +20,9 @@ type Props = {
   connected: boolean;
   role: UserRole;
   state: CombatStateView | null;
+  tokens: TokenView[];
+  selectedTokenId: string | null;
+  onSelectToken: (tokenId: string | null) => void;
 };
 
 const KIND_LABELS: Record<ActorKind, string> = {
@@ -48,6 +52,11 @@ function CombatantCard({
   isActive,
   isGm,
   disabled,
+  linkedToken,
+  isTokenSelected,
+  allTokens,
+  onSelectToken,
+  onLinkToken,
   onHp,
   onToggleCondition,
   onToggleHidden,
@@ -57,20 +66,25 @@ function CombatantCard({
   isActive: boolean;
   isGm: boolean;
   disabled: boolean;
+  linkedToken: TokenView | null;
+  isTokenSelected: boolean;
+  allTokens: TokenView[];
+  onSelectToken: (tokenId: string) => void;
+  onLinkToken: (tokenId: string | null) => void;
   onHp: (action: HpAction) => void;
   onToggleCondition: (condition: string) => void;
   onToggleHidden: () => void;
   onRemove: () => void;
 }) {
-  // Значение урона/хила хранится локально в карточке каждого существа
   const [amount, setAmount] = useState("5");
   const parsedAmount = Math.max(0, Math.floor(Number(amount) || 0));
 
   // У монстров для игрока hpCurrent и hpMax приходят null с сервера
   const hasNumbers = item.hpCurrent !== null && item.hpMax !== null;
-  const hpPercent = hasNumbers
-    ? Math.max(0, Math.min(100, (item.hpCurrent! / item.hpMax!) * 100))
-    : null;
+  const hpPercent =
+    item.hpCurrent !== null && item.hpMax !== null && item.hpMax > 0
+      ? Math.max(0, Math.min(100, (item.hpCurrent / item.hpMax) * 100))
+      : null;
 
   return (
     <article
@@ -78,6 +92,7 @@ function CombatantCard({
         "combatant",
         isActive ? "combatant--active" : "",
         item.isHidden ? "combatant--hidden" : "",
+        isTokenSelected ? "combatant--token-selected" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -115,7 +130,7 @@ function CombatantCard({
         )}
       </div>
 
-      {/* Полоса здоровья: числа для GM и PC, либо текстовый статус для игроков на монстрах */}
+      {/* Полоса здоровья: числа для GM и PC, текстовый статус для игроков на монстрах */}
       <div className="hp-row">
         <div className="hp-bar">
           {hpPercent !== null ? (
@@ -124,7 +139,9 @@ function CombatantCard({
               style={{ width: `${hpPercent}%` }}
             />
           ) : (
-            <div className={`hp-fill hp-fill--${item.healthStatus} hp-fill--full`} />
+            <div
+              className={`hp-fill hp-fill--${item.healthStatus} hp-fill--full`}
+            />
           )}
         </div>
         <span className="hp-text">
@@ -168,7 +185,9 @@ function CombatantCard({
               <option value="">+ статус</option>
               {CONDITION_PRESETS.map((preset) => (
                 <option key={preset} value={preset}>
-                  {item.conditions.includes(preset) ? `Снять: ${preset}` : preset}
+                  {item.conditions.includes(preset)
+                    ? `Снять: ${preset}`
+                    : preset}
                 </option>
               ))}
             </select>
@@ -213,15 +232,69 @@ function CombatantCard({
           </button>
         </div>
       )}
+
+      {/* Связь с токеном на активной сцене */}
+      {(linkedToken || (isGm && allTokens.length > 0)) && (
+        <div className="row">
+          {linkedToken ? (
+            <>
+              <button
+                type="button"
+                className={`chip ${isTokenSelected ? "chip--primary" : ""}`}
+                onClick={() => onSelectToken(linkedToken.id)}
+                title="Выделить токен на карте"
+              >
+                Токен: {linkedToken.name} ({linkedToken.x},{linkedToken.y})
+              </button>
+              {isGm && (
+                <button
+                  type="button"
+                  className="chip chip--danger"
+                  disabled={disabled}
+                  onClick={() => onLinkToken(null)}
+                  title="Отвязать токен от этого участника"
+                >
+                  Отвязать
+                </button>
+              )}
+            </>
+          ) : (
+            isGm && (
+              <select
+                className="cond-select"
+                value=""
+                disabled={disabled}
+                onChange={(e) => {
+                  if (e.target.value) onLinkToken(e.target.value);
+                }}
+              >
+                <option value="">+ привязать токен на карте</option>
+                {allTokens.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.x},{t.y}){t.combatantId ? " · привязан" : ""}
+                  </option>
+                ))}
+              </select>
+            )
+          )}
+        </div>
+      )}
     </article>
   );
 }
 
-export function CombatTracker({ socket, connected, role, state }: Props) {
+export function CombatTracker({
+  socket,
+  connected,
+  role,
+  state,
+  tokens,
+  selectedTokenId,
+  onSelectToken,
+}: Props) {
   const isGm = role === "gm";
   const [error, setError] = useState<string | null>(null);
 
-  // Поля формы добавления участника
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ActorKind>("monster");
   const [initiative, setInitiative] = useState("10");
@@ -231,9 +304,16 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
 
   const disabled = !socket || !connected;
 
-  // Хелпер для показа ошибок от сервера на любом действии трекера
   function handleAck(ack: { ok: true } | { ok: false; error: string }) {
     setError(ack.ok ? null : ack.error);
+  }
+
+  function handleRequestError(err: unknown) {
+    setError(
+      err instanceof Error
+        ? `Нет ответа от сервера: ${err.message}`
+        : "Нет ответа от сервера"
+    );
   }
 
   async function handleAdd() {
@@ -241,8 +321,6 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
     setError(null);
 
     try {
-      // timeout(3000) заставит промис упасть в catch, если сервер не ответит за 3 секунды
-      // (например, не перезапущен или в нём не подключён registerCombatHandlers)
       const ack = await socket.timeout(3000).emitWithAck("combat:add", {
         name,
         kind,
@@ -256,12 +334,7 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
         setName("");
       }
     } catch (err) {
-      // Ловим таймаут или сетевой сбой — вместо молчания покажем текст прямо в трекере
-      setError(
-        err instanceof Error
-          ? `Нет ответа от сервера: ${err.message}`
-          : "Нет ответа от сервера"
-      );
+      handleRequestError(err);
     }
   }
 
@@ -272,9 +345,7 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
       <div className="row">
         <strong>Трекер боя</strong>
         <span className="badge">Раунд {state?.round ?? 1}</span>
-        <span
-          className={`badge ${state?.isActive ? "badge--online" : ""}`}
-        >
+        <span className={`badge ${state?.isActive ? "badge--online" : ""}`}>
           {state?.isActive ? "Идёт" : "Пауза"}
         </span>
       </div>
@@ -287,10 +358,12 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
             disabled={disabled || combatants.length === 0}
             onClick={() =>
               void socket
-                ?.emitWithAck("combat:toggleActive", {
+                ?.timeout(4000)
+                .emitWithAck("combat:toggleActive", {
                   active: !(state?.isActive ?? false),
                 })
                 .then(handleAck)
+                .catch(handleRequestError)
             }
           >
             {state?.isActive ? "Пауза" : "Начать"}
@@ -301,8 +374,10 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
             disabled={disabled || combatants.length === 0}
             onClick={() =>
               void socket
-                ?.emitWithAck("combat:turn", { direction: "prev" })
+                ?.timeout(4000)
+                .emitWithAck("combat:turn", { direction: "prev" })
                 .then(handleAck)
+                .catch(handleRequestError)
             }
           >
             ← Ход
@@ -313,8 +388,10 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
             className="chip chip--primary"
             onClick={() =>
               void socket
-                ?.emitWithAck("combat:turn", { direction: "next" })
+                ?.timeout(4000)
+                .emitWithAck("combat:turn", { direction: "next" })
                 .then(handleAck)
+                .catch(handleRequestError)
             }
           >
             Ход →
@@ -325,7 +402,11 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
             className="chip chip--danger"
             disabled={disabled || combatants.length === 0}
             onClick={() =>
-              void socket?.emitWithAck("combat:clear").then(handleAck)
+              void socket
+                ?.timeout(4000)
+                .emitWithAck("combat:clear")
+                .then(handleAck)
+                .catch(handleRequestError)
             }
           >
             Очистить
@@ -343,38 +424,78 @@ export function CombatTracker({ socket, connected, role, state }: Props) {
               : "Мастер ещё не начал бой."}
           </p>
         )}
-        {combatants.map((item) => (
-          <CombatantCard
-            key={item.id}
-            item={item}
-            isActive={state?.activeCombatantId === item.id}
-            isGm={isGm}
-            disabled={disabled}
-            onHp={(action) =>
-              void socket
-                ?.emitWithAck("combat:hp", { combatantId: item.id, action })
-                .then(handleAck)
-            }
-            onToggleCondition={(condition) =>
-              void socket
-                ?.emitWithAck("combat:toggleCondition", {
-                  combatantId: item.id,
-                  condition,
-                })
-                .then(handleAck)
-            }
-            onToggleHidden={() =>
-              void socket
-                ?.emitWithAck("combat:toggleHidden", { combatantId: item.id })
-                .then(handleAck)
-            }
-            onRemove={() =>
-              void socket
-                ?.emitWithAck("combat:remove", { combatantId: item.id })
-                .then(handleAck)
-            }
-          />
-        ))}
+        {combatants.map((item) => {
+          const linkedToken =
+            tokens.find((t) => t.combatantId === item.id) ?? null;
+          return (
+            <CombatantCard
+              key={item.id}
+              item={item}
+              isActive={state?.activeCombatantId === item.id}
+              isGm={isGm}
+              disabled={disabled}
+              linkedToken={linkedToken}
+              isTokenSelected={
+                linkedToken !== null && selectedTokenId === linkedToken.id
+              }
+              allTokens={tokens}
+              onSelectToken={(tokenId) => onSelectToken(tokenId)}
+              onLinkToken={(tokenId) => {
+                if (tokenId === null) {
+                  if (!linkedToken) return;
+                  void socket
+                    ?.timeout(4000)
+                    .emitWithAck("token:linkCombatant", {
+                      tokenId: linkedToken.id,
+                      combatantId: null,
+                    })
+                    .then(handleAck)
+                    .catch(handleRequestError);
+                } else {
+                  void socket
+                    ?.timeout(4000)
+                    .emitWithAck("token:linkCombatant", {
+                      tokenId,
+                      combatantId: item.id,
+                    })
+                    .then(handleAck)
+                    .catch(handleRequestError);
+                }
+              }}
+              onHp={(action) =>
+                void socket
+                  ?.timeout(4000)
+                  .emitWithAck("combat:hp", { combatantId: item.id, action })
+                  .then(handleAck)
+                  .catch(handleRequestError)
+              }
+              onToggleCondition={(condition) =>
+                void socket
+                  ?.timeout(4000)
+                  .emitWithAck("combat:toggleCondition", {
+                    combatantId: item.id,
+                    condition,
+                  })
+                  .then(handleAck)
+                  .catch(handleRequestError)
+              }
+              onToggleHidden={() =>
+                void socket
+                  ?.timeout(4000)
+                  .emitWithAck("combat:toggleHidden", { combatantId: item.id })
+                  .then(handleAck)
+                  .catch(handleRequestError)
+              }
+              onRemove={() =>
+                void socket
+                  ?.timeout(4000)
+                  .emitWithAck("combat:remove", { combatantId: item.id })
+                  .then(handleAck)
+                  .catch(handleRequestError)
+              }
+            />
+          );
+        })}
       </div>
 
       {isGm && (

@@ -1,0 +1,1204 @@
+import { useEffect, useState } from "react";
+import type { Socket } from "socket.io-client";
+import {
+  ABILITIES,
+  SKILLS,
+  createDefaultActorData,
+  formatMod,
+  getAbilityMod,
+  getPassivePerception,
+  getProficiencyBonus,
+  getSaveBonus,
+  getSkillBonus,
+  getSpellAttackBonus,
+  getSpellSaveDc,
+  type AbilityKey,
+  type ActorAttack,
+  type ActorData,
+  type ActorKind,
+  type ActorView,
+  type InventoryItem,
+  type SkillKey,
+  type SkillProficiency,
+} from "../../src/types/dnd";
+import type {
+  ClientToServerEvents,
+  RollAck,
+  ServerToClientEvents,
+  SessionUser,
+} from "../../src/types/events";
+
+type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+type Props = {
+  socket: TypedSocket | null;
+  connected: boolean;
+  currentUser: SessionUser;
+  actors: ActorView[];
+  onRoll: (expression: string, label: string, isSecret?: boolean) => Promise<RollAck | null>;
+};
+
+type DraftMeta = {
+  id?: string;
+  name: string;
+  kind: ActorKind;
+  isHidden: boolean;
+  data: ActorData;
+};
+
+const KIND_LABELS: Record<ActorKind, string> = {
+  pc: "PC",
+  npc: "NPC",
+  monster: "MON",
+};
+
+function makeLocalId(): string {
+  return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+}
+
+function actorToDraft(actor: ActorView): DraftMeta {
+  return {
+    id: actor.id,
+    name: actor.name,
+    kind: actor.kind,
+    isHidden: actor.isHidden,
+    // Клонируем JSON, чтобы правки формы не мутировали state из пропсов
+    data: structuredClone(actor.data),
+  };
+}
+
+export function CharacterSheet({
+  socket,
+  connected,
+  currentUser,
+  actors,
+  onRoll,
+}: Props) {
+  const isGm = currentUser.role === "gm";
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<DraftMeta | null>(null);
+  const [dirty, setDirty] = useState(false);
+
+  const [status, setStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Поля формы отправки в бой (для GM)
+  const [copyCount, setCopyCount] = useState("1");
+  const [initMode, setInitMode] = useState<"roll" | "manual">("roll");
+  const [manualInit, setManualInit] = useState("10");
+
+  // Если сервер обновил актёра (например, после отдыха) и у пользователя нет несохранённых правок — подтягиваем свежие данные
+  useEffect(() => {
+    if (!selectedId) {
+      if (!draft && actors.length > 0) {
+        const first = actors[0];
+        setSelectedId(first.id);
+        setDraft(actorToDraft(first));
+      }
+      return;
+    }
+
+    const found = actors.find((a) => a.id === selectedId);
+    if (!found) {
+      setSelectedId(null);
+      setDraft(null);
+      setDirty(false);
+      return;
+    }
+
+    if (!dirty) {
+      setDraft(actorToDraft(found));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [actors, selectedId, dirty]);
+
+  const selectedActor = selectedId
+    ? actors.find((a) => a.id === selectedId) ?? null
+    : null;
+
+  // Может ли текущий пользователь редактировать открытый лист
+  const canEdit =
+    draft !== null &&
+    (!draft.id || isGm || selectedActor?.ownerId === currentUser.id);
+
+  function updateData(updater: (prev: ActorData) => ActorData) {
+    setDraft((prev) => (prev ? { ...prev, data: updater(prev.data) } : prev));
+    setDirty(true);
+    setStatus(null);
+  }
+
+  function startNew(kind: ActorKind) {
+    setSelectedId(null);
+    setDraft({
+      name: kind === "pc" ? "Новый герой" : kind === "npc" ? "Новый NPC" : "Гоблин",
+      kind,
+      isHidden: isGm && kind !== "pc",
+      data: createDefaultActorData(),
+    });
+    setDirty(true);
+    setStatus(null);
+  }
+
+  function selectActor(actor: ActorView) {
+    if (dirty && !window.confirm("Есть несохранённые изменения. Переключиться без сохранения?")) {
+      return;
+    }
+    setSelectedId(actor.id);
+    setDraft(actorToDraft(actor));
+    setDirty(false);
+    setStatus(null);
+  }
+
+  async function handleSave() {
+    if (!socket || !connected || !draft || !canEdit || busy) return;
+    setBusy(true);
+    setStatus(null);
+    try {
+      const ack = await socket.timeout(4000).emitWithAck("actor:save", {
+        id: draft.id,
+        name: draft.name,
+        kind: draft.kind,
+        isHidden: isGm ? draft.isHidden : undefined,
+        data: {
+          ...draft.data,
+          proficiencyBonus: getProficiencyBonus(draft.data.level),
+        },
+      });
+      if (!ack.ok) {
+        setStatus({ kind: "err", text: ack.error });
+        return;
+      }
+      setSelectedId(ack.actorId);
+      setDraft((prev) => (prev ? { ...prev, id: ack.actorId } : prev));
+      setDirty(false);
+      setStatus({ kind: "ok", text: "Лист сохранён" });
+    } catch {
+      setStatus({ kind: "err", text: "Нет ответа от сервера" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDelete() {
+    if (!socket || !connected || !draft?.id || !canEdit || busy) return;
+    if (!window.confirm(`Удалить лист «${draft.name}»?`)) return;
+    setBusy(true);
+    try {
+      const ack = await socket.timeout(4000).emitWithAck("actor:delete", {
+        actorId: draft.id,
+      });
+      if (!ack.ok) {
+        setStatus({ kind: "err", text: ack.error });
+        return;
+      }
+      setSelectedId(null);
+      setDraft(null);
+      setDirty(false);
+      setStatus({ kind: "ok", text: "Лист удалён" });
+    } catch {
+      setStatus({ kind: "err", text: "Нет ответа от сервера" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRest(kind: "short" | "long" | "hitDie") {
+    if (!socket || !connected || !draft?.id || busy) return;
+    if (dirty) {
+      setStatus({ kind: "err", text: "Сначала сохрани изменения на листе" });
+      return;
+    }
+    setBusy(true);
+    setStatus(null);
+    try {
+      const ack = await socket.timeout(4000).emitWithAck("actor:rest", {
+        actorId: draft.id,
+        kind,
+      });
+      setStatus({ kind: ack.ok ? "ok" : "err", text: ack.ok ? ack.message : ack.error });
+    } catch {
+      setStatus({ kind: "err", text: "Нет ответа от сервера" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSendToCombat() {
+    if (!socket || !connected || !draft?.id || !isGm || busy) return;
+    if (dirty) {
+      setStatus({ kind: "err", text: "Сначала сохрани изменения на листе" });
+      return;
+    }
+    setBusy(true);
+    setStatus(null);
+    try {
+      const count = Math.min(10, Math.max(1, Math.floor(Number(copyCount) || 1)));
+      const ack = await socket.timeout(4000).emitWithAck("actor:toCombat", {
+        actorId: draft.id,
+        count,
+        initiativeMode: initMode,
+        initiative: initMode === "manual" ? Math.floor(Number(manualInit) || 0) : undefined,
+      });
+      setStatus({
+        kind: ack.ok ? "ok" : "err",
+        text: ack.ok
+          ? `Отправлено в трекер боя: ${count} шт.`
+          : ack.error,
+      });
+    } catch {
+      setStatus({ kind: "err", text: "Нет ответа от сервера" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function quickRoll(expression: string, label: string) {
+    if (!draft) return;
+    const isSecret = isGm && draft.isHidden;
+    const ack = await onRoll(expression, `${draft.name} — ${label}`, isSecret);
+    if (!ack) return;
+    if (ack.ok) {
+      setStatus({
+        kind: "ok",
+        text: `${label}: ${ack.entry.payload.result.total} (${expression})`,
+      });
+    } else {
+      setStatus({ kind: "err", text: ack.error });
+    }
+  }
+
+  function cycleSkillProf(skillKey: SkillKey) {
+    if (!canEdit) return;
+    updateData((d) => {
+      const current = d.skills?.[skillKey] ?? 0;
+      const next = ((current + 1) % 3) as SkillProficiency;
+      return { ...d, skills: { ...d.skills, [skillKey]: next } };
+    });
+  }
+
+  function updateSlotPool(level: number, field: "current" | "max", raw: number) {
+    const val = Math.min(20, Math.max(0, Math.floor(raw || 0)));
+    updateData((d) => {
+      const slots = { ...(d.spellSlots ?? {}) };
+      const existing = slots[level] ?? { current: 0, max: 0 };
+      const next = { ...existing, [field]: val };
+      if (field === "max" && next.current > next.max) next.current = next.max;
+      if (field === "current" && next.current > next.max) next.max = next.current;
+      slots[level] = next;
+      return { ...d, spellSlots: slots };
+    });
+  }
+
+  function addAttack() {
+    const attack: ActorAttack = {
+      id: makeLocalId(),
+      name: "Длинный меч",
+      ability: "str",
+      proficient: true,
+      bonusFlat: 0,
+      damageDice: "1d8",
+      damageType: "рубящий",
+    };
+    updateData((d) => ({ ...d, attacks: [...(d.attacks ?? []), attack] }));
+  }
+
+  function addItem() {
+    const item: InventoryItem = { id: makeLocalId(), name: "Зелье лечения", qty: 1, weight: 0.5 };
+    updateData((d) => ({ ...d, inventory: [...(d.inventory ?? []), item] }));
+  }
+
+  // Вычисляемые поля D&D 5e
+  const prof = draft ? getProficiencyBonus(draft.data.level) : 2;
+  const passivePerc = draft ? getPassivePerception(draft.data) : 10;
+  const spellDc = draft ? getSpellSaveDc(draft.data) : null;
+  const spellAtk = draft ? getSpellAttackBonus(draft.data) : null;
+  const hitDice = draft?.data.hitDice ?? { die: 8, current: 1, max: 1 };
+  const currency = draft?.data.currency ?? { cp: 0, sp: 0, gp: 0, pp: 0 };
+
+  return (
+    <div className="sheet-layout">
+      {/* Левая колонка: список персонажей / шаблонов */}
+      <aside className="card sheet-sidebar">
+        <div className="row">
+          <strong>Персонажи</strong>
+          <span className="spacer" />
+          <span className="badge">{actors.length}</span>
+        </div>
+
+        <div className="row">
+          <button type="button" className="chip chip--primary" onClick={() => startNew("pc")}>
+            + PC
+          </button>
+          {isGm && (
+            <>
+              <button type="button" className="chip" onClick={() => startNew("npc")}>
+                + NPC
+              </button>
+              <button type="button" className="chip" onClick={() => startNew("monster")}>
+                + MON
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="actor-list">
+          {actors.length === 0 && (
+            <p className="muted">Пока пусто. Создай первого персонажа кнопкой выше.</p>
+          )}
+          {actors.map((actor) => (
+            <button
+              key={actor.id}
+              type="button"
+              className={`actor-item ${selectedId === actor.id ? "actor-item--active" : ""}`}
+              onClick={() => selectActor(actor)}
+            >
+              <div className="row">
+                <strong>{actor.name}</strong>
+                <span className="spacer" />
+                <span className={`badge badge--kind-${actor.kind}`}>
+                  {KIND_LABELS[actor.kind]}
+                </span>
+              </div>
+              <div className="muted">
+                Ур. {actor.data.level}
+                {actor.data.className ? ` · ${actor.data.className}` : ""} · HP{" "}
+                {actor.data.hp.current}/{actor.data.hp.max}
+                {actor.isHidden ? " · СКРЫТ" : ""}
+              </div>
+            </button>
+          ))}
+        </div>
+      </aside>
+
+      {/* Правая колонка: сам лист персонажа */}
+      <section className="card sheet-main">
+        {!draft ? (
+          <p className="muted">Выбери лист слева или создай новый.</p>
+        ) : (
+          <div className="sheet-sections">
+            {/* Шапка */}
+            <div className="row">
+              {draft.data.portraitUrl && (
+                <img
+                  src={draft.data.portraitUrl}
+                  alt={draft.name}
+                  className="sheet-portrait"
+                />
+              )}
+              <input
+                type="text"
+                value={draft.name}
+                disabled={!canEdit}
+                onChange={(e) => {
+                  setDraft({ ...draft, name: e.target.value });
+                  setDirty(true);
+                }}
+                style={{ fontSize: "18px", fontWeight: 700, flex: 1, minWidth: "160px" }}
+              />
+              {isGm && (
+                <select
+                  className="select-input"
+                  value={draft.kind}
+                  onChange={(e) => {
+                    setDraft({ ...draft, kind: e.target.value as ActorKind });
+                    setDirty(true);
+                  }}
+                >
+                  <option value="pc">PC</option>
+                  <option value="npc">NPC</option>
+                  <option value="monster">MON</option>
+                </select>
+              )}
+              {isGm && (
+                <label className="row muted">
+                  <input
+                    type="checkbox"
+                    checked={draft.isHidden}
+                    onChange={(e) => {
+                      setDraft({ ...draft, isHidden: e.target.checked });
+                      setDirty(true);
+                    }}
+                  />
+                  Скрыт
+                </label>
+              )}
+              {canEdit && (
+                <button
+                  type="button"
+                  disabled={!connected || busy}
+                  onClick={() => void handleSave()}
+                >
+                  {dirty ? "Сохранить *" : "Сохранить"}
+                </button>
+              )}
+              {canEdit && draft.id && (
+                <button
+                  type="button"
+                  className="chip chip--danger"
+                  disabled={!connected || busy}
+                  onClick={() => void handleDelete()}
+                >
+                  Удалить
+                </button>
+              )}
+            </div>
+
+            {status && (
+              <p className={status.kind === "err" ? "error" : "status-ok"}>
+                {status.text}
+              </p>
+            )}
+
+            {/* Отправка в трекер боя (только мастер) */}
+            {isGm && draft.id && (
+              <div className="row sheet-subbox">
+                <span className="muted">В трекер боя:</span>
+                <label className="row muted">
+                  Копий
+                  <input
+                    type="number"
+                    min="1"
+                    max="10"
+                    className="num-input"
+                    value={copyCount}
+                    onChange={(e) => setCopyCount(e.target.value)}
+                  />
+                </label>
+                <select
+                  className="select-input"
+                  value={initMode}
+                  onChange={(e) => setInitMode(e.target.value as "roll" | "manual")}
+                >
+                  <option value="roll">Авто-иниц. (1d20+ЛОВ)</option>
+                  <option value="manual">Вручную</option>
+                </select>
+                {initMode === "manual" && (
+                  <input
+                    type="number"
+                    className="num-input"
+                    value={manualInit}
+                    onChange={(e) => setManualInit(e.target.value)}
+                  />
+                )}
+                <button
+                  type="button"
+                  className="chip chip--primary"
+                  disabled={!connected || busy}
+                  onClick={() => void handleSendToCombat()}
+                >
+                  Отправить в бой
+                </button>
+              </div>
+            )}
+
+            {/* Основные поля и производные показатели */}
+            <div className="sheet-grid-top">
+              <label className="mini-field">
+                <span>Класс / роль</span>
+                <input
+                  type="text"
+                  disabled={!canEdit}
+                  value={draft.data.className ?? ""}
+                  onChange={(e) =>
+                    updateData((d) => ({ ...d, className: e.target.value }))
+                  }
+                  placeholder="Воин, Колдун..."
+                />
+              </label>
+              <label className="mini-field">
+                <span>Уровень</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="20"
+                  disabled={!canEdit}
+                  className="num-input"
+                  value={draft.data.level}
+                  onChange={(e) =>
+                    updateData((d) => ({
+                      ...d,
+                      level: Math.min(20, Math.max(1, Math.floor(Number(e.target.value) || 1))),
+                    }))
+                  }
+                />
+              </label>
+              <label className="mini-field">
+                <span>AC</span>
+                <input
+                  type="number"
+                  disabled={!canEdit}
+                  className="num-input"
+                  value={draft.data.ac}
+                  onChange={(e) =>
+                    updateData((d) => ({ ...d, ac: Math.max(0, Math.floor(Number(e.target.value) || 0)) }))
+                  }
+                />
+              </label>
+              <label className="mini-field">
+                <span>Скорость (фт)</span>
+                <input
+                  type="number"
+                  disabled={!canEdit}
+                  className="num-input"
+                  value={draft.data.speedFt}
+                  onChange={(e) =>
+                    updateData((d) => ({
+                      ...d,
+                      speedFt: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </label>
+              <label className="mini-field">
+                <span>Истощение (0–6)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="6"
+                  disabled={!canEdit}
+                  className="num-input"
+                  value={draft.data.exhaustion ?? 0}
+                  onChange={(e) =>
+                    updateData((d) => ({
+                      ...d,
+                      exhaustion: Math.min(6, Math.max(0, Math.floor(Number(e.target.value) || 0))),
+                    }))
+                  }
+                />
+              </label>
+            </div>
+
+            <div className="row">
+              <span className="badge">БМ: {formatMod(prof)}</span>
+              <span className="badge">Пассив. внимат.: {passivePerc}</span>
+              <button
+                type="button"
+                className="chip"
+                onClick={() => {
+                  const dexMod = getAbilityMod(draft.data.abilities.dex);
+                  void quickRoll(`1d20${formatMod(dexMod)}`, "Инициатива");
+                }}
+              >
+                Инициатива {formatMod(getAbilityMod(draft.data.abilities.dex))}
+              </button>
+              <label className="row muted" style={{ flex: 1, minWidth: "180px" }}>
+                Портрет URL
+                <input
+                  type="text"
+                  disabled={!canEdit}
+                  value={draft.data.portraitUrl ?? ""}
+                  onChange={(e) =>
+                    updateData((d) => ({ ...d, portraitUrl: e.target.value }))
+                  }
+                  placeholder="https://..."
+                  style={{ flex: 1, minWidth: "120px" }}
+                />
+              </label>
+            </div>
+
+            {/* HP, кости хитов и отдых */}
+            <div className="sheet-subbox form">
+              <div className="row">
+                <strong>Здоровье и отдых</strong>
+                <span className="spacer" />
+                {canEdit && draft.id && (
+                  <>
+                    <button
+                      type="button"
+                      className="chip chip--heal"
+                      disabled={!connected || busy || hitDice.current <= 0}
+                      onClick={() => void handleRest("hitDie")}
+                    >
+                      Потратить 1d{hitDice.die}
+                    </button>
+                    <button
+                      type="button"
+                      className="chip"
+                      disabled={!connected || busy}
+                      onClick={() => void handleRest("short")}
+                    >
+                      Короткий отдых
+                    </button>
+                    <button
+                      type="button"
+                      className="chip chip--primary"
+                      disabled={!connected || busy}
+                      onClick={() => void handleRest("long")}
+                    >
+                      Длинный отдых
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="row">
+                <label className="mini-field">
+                  <span>HP текущ.</span>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={!canEdit}
+                    className="num-input"
+                    value={draft.data.hp.current}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        hp: { ...d.hp, current: Math.max(0, Math.floor(Number(e.target.value) || 0)) },
+                      }))
+                    }
+                  />
+                </label>
+                <label className="mini-field">
+                  <span>HP макс.</span>
+                  <input
+                    type="number"
+                    min="1"
+                    disabled={!canEdit}
+                    className="num-input"
+                    value={draft.data.hp.max}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        hp: { ...d.hp, max: Math.max(1, Math.floor(Number(e.target.value) || 1)) },
+                      }))
+                    }
+                  />
+                </label>
+                <label className="mini-field">
+                  <span>Врем. HP</span>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={!canEdit}
+                    className="num-input"
+                    value={draft.data.hp.temp}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        hp: { ...d.hp, temp: Math.max(0, Math.floor(Number(e.target.value) || 0)) },
+                      }))
+                    }
+                  />
+                </label>
+                <label className="mini-field">
+                  <span>Кость хитов</span>
+                  <select
+                    className="select-input"
+                    disabled={!canEdit}
+                    value={hitDice.die}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        hitDice: { ...hitDice, die: Number(e.target.value) },
+                      }))
+                    }
+                  >
+                    {[6, 8, 10, 12].map((die) => (
+                      <option key={die} value={die}>d{die}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="mini-field">
+                  <span>Остаток к.х.</span>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={!canEdit}
+                    className="num-input"
+                    value={hitDice.current}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        hitDice: { ...hitDice, current: Math.max(0, Math.floor(Number(e.target.value) || 0)) },
+                      }))
+                    }
+                  />
+                </label>
+                <label className="mini-field">
+                  <span>Макс. к.х.</span>
+                  <input
+                    type="number"
+                    min="1"
+                    disabled={!canEdit}
+                    className="num-input"
+                    value={hitDice.max}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        hitDice: { ...hitDice, max: Math.max(1, Math.floor(Number(e.target.value) || 1)) },
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* 6 характеристик + спасброски */}
+            <div className="abilities-grid">
+              {ABILITIES.map((ab) => {
+                const score = draft.data.abilities[ab.key];
+                const mod = getAbilityMod(score);
+                const saveProf = Boolean(draft.data.savingThrows?.[ab.key]);
+                const saveBonus = getSaveBonus(draft.data, ab.key);
+                return (
+                  <div key={ab.key} className="ability-box">
+                    <span className="muted">{ab.short}</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="30"
+                      disabled={!canEdit}
+                      className="num-input"
+                      style={{ textAlign: "center", width: "54px" }}
+                      value={score}
+                      onChange={(e) =>
+                        updateData((d) => ({
+                          ...d,
+                          abilities: {
+                            ...d.abilities,
+                            [ab.key]: Math.min(30, Math.max(1, Math.floor(Number(e.target.value) || 1))),
+                          },
+                        }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="chip"
+                      onClick={() =>
+                        void quickRoll(`1d20${formatMod(mod)}`, `Проверка ${ab.label}`)
+                      }
+                    >
+                      {formatMod(mod)}
+                    </button>
+                    <div className="row" style={{ gap: "4px", justifyContent: "center" }}>
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit}
+                        checked={saveProf}
+                        title="Владение спасброском"
+                        onChange={(e) =>
+                          updateData((d) => ({
+                            ...d,
+                            savingThrows: { ...d.savingThrows, [ab.key]: e.target.checked },
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="skill-roll"
+                        onClick={() =>
+                          void quickRoll(`1d20${formatMod(saveBonus)}`, `Спасбросок ${ab.label}`)
+                        }
+                      >
+                        Спас {formatMod(saveBonus)}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Навыки (18) */}
+            <div className="sheet-subbox form">
+              <strong>Навыки</strong>
+              <span className="muted">Клик по кружку: — (нет) → ● (владение) → ★ (компетентность)</span>
+              <div className="skills-grid">
+                {SKILLS.map((skill) => {
+                  const rank = draft.data.skills?.[skill.key] ?? 0;
+                  const bonus = getSkillBonus(draft.data, skill.key);
+                  return (
+                    <div key={skill.key} className="skill-row">
+                      <button
+                        type="button"
+                        className="prof-dot"
+                        disabled={!canEdit}
+                        onClick={() => cycleSkillProf(skill.key)}
+                        title="Переключить владение"
+                      >
+                        {rank === 2 ? "★" : rank === 1 ? "●" : "○"}
+                      </button>
+                      <span className="skill-name">{skill.label}</span>
+                      <button
+                        type="button"
+                        className="chip"
+                        onClick={() =>
+                          void quickRoll(`1d20${formatMod(bonus)}`, skill.label)
+                        }
+                      >
+                        {formatMod(bonus)}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Атаки с клик-броском попадания и урона */}
+            <div className="sheet-subbox form">
+              <div className="row">
+                <strong>Атаки и кантрипы</strong>
+                <span className="spacer" />
+                {canEdit && (
+                  <button type="button" className="chip" onClick={addAttack}>
+                    + Атака
+                  </button>
+                )}
+              </div>
+              {(draft.data.attacks ?? []).map((atk) => {
+                const mod = getAbilityMod(draft.data.abilities[atk.ability]);
+                const hitBonus = mod + (atk.proficient ? prof : 0) + atk.bonusFlat;
+                const dmgExpr = `${atk.damageDice}${mod !== 0 ? formatMod(mod) : ""}`;
+                return (
+                  <div key={atk.id} className="row attack-row">
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      value={atk.name}
+                      onChange={(e) =>
+                        updateData((d) => ({
+                          ...d,
+                          attacks: (d.attacks ?? []).map((a) =>
+                            a.id === atk.id ? { ...a, name: e.target.value } : a
+                          ),
+                        }))
+                      }
+                      style={{ width: "140px" }}
+                    />
+                    <select
+                      className="select-input"
+                      disabled={!canEdit}
+                      value={atk.ability}
+                      onChange={(e) =>
+                        updateData((d) => ({
+                          ...d,
+                          attacks: (d.attacks ?? []).map((a) =>
+                            a.id === atk.id ? { ...a, ability: e.target.value as AbilityKey } : a
+                          ),
+                        }))
+                      }
+                    >
+                      {ABILITIES.map((ab) => (
+                        <option key={ab.key} value={ab.key}>{ab.short}</option>
+                      ))}
+                    </select>
+                    <label className="row muted">
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit}
+                        checked={atk.proficient}
+                        onChange={(e) =>
+                          updateData((d) => ({
+                            ...d,
+                            attacks: (d.attacks ?? []).map((a) =>
+                              a.id === atk.id ? { ...a, proficient: e.target.checked } : a
+                            ),
+                          }))
+                        }
+                      />
+                      БМ
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      value={atk.damageDice}
+                      placeholder="1d8"
+                      onChange={(e) =>
+                        updateData((d) => ({
+                          ...d,
+                          attacks: (d.attacks ?? []).map((a) =>
+                            a.id === atk.id ? { ...a, damageDice: e.target.value } : a
+                          ),
+                        }))
+                      }
+                      style={{ width: "68px" }}
+                    />
+                    <button
+                      type="button"
+                      className="chip chip--primary"
+                      onClick={() => void quickRoll(`1d20${formatMod(hitBonus)}`, `${atk.name} (попадание)`)}
+                    >
+                      Атака {formatMod(hitBonus)}
+                    </button>
+                    <button
+                      type="button"
+                      className="chip chip--danger"
+                      onClick={() => void quickRoll(dmgExpr, `${atk.name} (урон${atk.damageType ? `: ${atk.damageType}` : ""})`)}
+                    >
+                      Урон {dmgExpr}
+                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        className="chip chip--danger"
+                        onClick={() =>
+                          updateData((d) => ({
+                            ...d,
+                            attacks: (d.attacks ?? []).filter((a) => a.id !== atk.id),
+                          }))
+                        }
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Заклинания, обычные ячейки и магия договора */}
+            <div className="sheet-subbox form">
+              <div className="row">
+                <strong>Заклинания и ячейки</strong>
+                <label className="row muted">
+                  Базовая хар-ка:
+                  <select
+                    className="select-input"
+                    disabled={!canEdit}
+                    value={draft.data.spellcastingAbility ?? ""}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        spellcastingAbility: (e.target.value || null) as AbilityKey | null,
+                      }))
+                    }
+                  >
+                    <option value="">Нет</option>
+                    {ABILITIES.map((ab) => (
+                      <option key={ab.key} value={ab.key}>{ab.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {spellDc !== null && <span className="badge">DC {spellDc}</span>}
+                {spellAtk !== null && <span className="badge">Атака {formatMod(spellAtk)}</span>}
+              </div>
+
+              <div className="slots-grid">
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((lvl) => {
+                  const pool = draft.data.spellSlots?.[lvl] ?? { current: 0, max: 0 };
+                  return (
+                    <div key={lvl} className="slot-box">
+                      <span className="muted">{lvl} кр.</span>
+                      <div className="row" style={{ gap: "4px", flexWrap: "nowrap" }}>
+                        <input
+                          type="number"
+                          min="0"
+                          max="20"
+                          disabled={!canEdit}
+                          className="num-input"
+                          style={{ width: "44px" }}
+                          value={pool.current}
+                          onChange={(e) => updateSlotPool(lvl, "current", Number(e.target.value))}
+                        />
+                        <span>/</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="20"
+                          disabled={!canEdit}
+                          className="num-input"
+                          style={{ width: "44px" }}
+                          value={pool.max}
+                          onChange={(e) => updateSlotPool(lvl, "max", Number(e.target.value))}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Отдельно: Магия договора (Колдун) */}
+              <div className="row">
+                <label className="row muted">
+                  <input
+                    type="checkbox"
+                    disabled={!canEdit}
+                    checked={Boolean(draft.data.pactSlots)}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        pactSlots: e.target.checked
+                          ? { level: 1, current: 1, max: 1 }
+                          : undefined,
+                      }))
+                    }
+                  />
+                  Магия договора (колдун)
+                </label>
+                {draft.data.pactSlots && (
+                  <>
+                    <label className="row muted">
+                      Круг
+                      <input
+                        type="number"
+                        min="1"
+                        max="9"
+                        disabled={!canEdit}
+                        className="num-input"
+                        style={{ width: "48px" }}
+                        value={draft.data.pactSlots.level}
+                        onChange={(e) =>
+                          updateData((d) => ({
+                            ...d,
+                            pactSlots: {
+                              ...d.pactSlots!,
+                              level: Math.min(9, Math.max(1, Math.floor(Number(e.target.value) || 1))),
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+                    <label className="row muted">
+                      Ячейки
+                      <input
+                        type="number"
+                        min="0"
+                        max="10"
+                        disabled={!canEdit}
+                        className="num-input"
+                        style={{ width: "48px" }}
+                        value={draft.data.pactSlots.current}
+                        onChange={(e) =>
+                          updateData((d) => ({
+                            ...d,
+                            pactSlots: {
+                              ...d.pactSlots!,
+                              current: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                            },
+                          }))
+                        }
+                      />
+                      /
+                      <input
+                        type="number"
+                        min="0"
+                        max="10"
+                        disabled={!canEdit}
+                        className="num-input"
+                        style={{ width: "48px" }}
+                        value={draft.data.pactSlots.max}
+                        onChange={(e) =>
+                          updateData((d) => ({
+                            ...d,
+                            pactSlots: {
+                              ...d.pactSlots!,
+                              max: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Инвентарь, валюта и заметки */}
+            <div className="sheet-subbox form">
+              <div className="row">
+                <strong>Инвентарь и валюта</strong>
+                <span className="spacer" />
+                {canEdit && (
+                  <button type="button" className="chip" onClick={addItem}>
+                    + Предмет
+                  </button>
+                )}
+              </div>
+
+              <div className="row">
+                {(["cp", "sp", "gp", "pp"] as const).map((coin) => (
+                  <label key={coin} className="row muted">
+                    {coin === "cp" ? "ММ" : coin === "sp" ? "СМ" : coin === "gp" ? "ЗМ" : "ПМ"}
+                    <input
+                      type="number"
+                      min="0"
+                      disabled={!canEdit}
+                      className="num-input"
+                      style={{ width: "68px" }}
+                      value={currency[coin]}
+                      onChange={(e) =>
+                        updateData((d) => ({
+                          ...d,
+                          currency: {
+                            ...currency,
+                            [coin]: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                          },
+                        }))
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {(draft.data.inventory ?? []).map((item) => (
+                <div key={item.id} className="row">
+                  <input
+                    type="text"
+                    disabled={!canEdit}
+                    value={item.name}
+                    style={{ flex: 1, minWidth: "140px" }}
+                    onChange={(e) =>
+                      updateData((d) => ({
+                        ...d,
+                        inventory: (d.inventory ?? []).map((it) =>
+                          it.id === item.id ? { ...it, name: e.target.value } : it
+                        ),
+                      }))
+                    }
+                  />
+                  <label className="row muted">
+                    ×
+                    <input
+                      type="number"
+                      min="0"
+                      disabled={!canEdit}
+                      className="num-input"
+                      style={{ width: "60px" }}
+                      value={item.qty}
+                      onChange={(e) =>
+                        updateData((d) => ({
+                          ...d,
+                          inventory: (d.inventory ?? []).map((it) =>
+                            it.id === item.id
+                              ? { ...it, qty: Math.max(0, Math.floor(Number(e.target.value) || 0)) }
+                              : it
+                          ),
+                        }))
+                      }
+                    />
+                  </label>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      className="chip chip--danger"
+                      onClick={() =>
+                        updateData((d) => ({
+                          ...d,
+                          inventory: (d.inventory ?? []).filter((it) => it.id !== item.id),
+                        }))
+                      }
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+
+              <label className="mini-field">
+                <span>Заметки, заклинания, особенности</span>
+                <textarea
+                  className="notes-area"
+                  disabled={!canEdit}
+                  rows={4}
+                  value={draft.data.notes ?? ""}
+                  onChange={(e) =>
+                    updateData((d) => ({ ...d, notes: e.target.value }))
+                  }
+                />
+              </label>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

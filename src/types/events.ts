@@ -1,6 +1,27 @@
 import type { RollResult } from "./dice";
-import type { ActorKind, UserRole } from "./dnd";
+import type {
+  ActorKind,
+  ActorRestAck,
+  ActorRestInput,
+  ActorSaveAck,
+  ActorSaveInput,
+  ActorToCombatInput,
+  ActorView,
+  UserRole,
+} from "./dnd";
 import type { CombatStateView, HpAction, SimpleAck } from "./combat";
+import type {
+  MapFogInput,
+  MapPingEvent,
+  MapSaveAck,
+  MapStateView,
+  SceneSaveInput,
+  TokenCreateInput,
+  TokenUpdateInput,
+  TokenToCombatInput,
+} from "./map";
+
+
 
 export type SessionUser = {
   id: string;
@@ -68,6 +89,66 @@ export interface ClientToServerEvents {
     callback: (ack: SimpleAck) => void
   ) => void;
   "combat:clear": (callback: (ack: SimpleAck) => void) => void;
+  "actor:save": (
+    input: ActorSaveInput,
+    callback: (ack: ActorSaveAck) => void
+  ) => void;
+  "actor:delete": (
+    input: { actorId: string },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "actor:rest": (
+    input: ActorRestInput,
+    callback: (ack: ActorRestAck) => void
+  ) => void;
+  "actor:toCombat": (
+    input: ActorToCombatInput,
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "scene:save": (
+    input: SceneSaveInput,
+    callback: (ack: MapSaveAck) => void
+  ) => void;
+  "scene:activate": (
+    input: { sceneId: string },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "scene:delete": (
+    input: { sceneId: string },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "scene:fog": (
+    input: MapFogInput,
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "token:create": (
+    input: TokenCreateInput,
+    callback: (ack: MapSaveAck) => void
+  ) => void;
+  "token:move": (
+    input: { tokenId: string; x: number; y: number },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "token:update": (
+    input: TokenUpdateInput,
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "token:delete": (
+    input: { tokenId: string },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "map:ping": (
+    input: { sceneId: string; xCells: number; yCells: number },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "token:linkCombatant": (
+    input: { tokenId: string; combatantId: string | null },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "token:toCombat": (
+    input: TokenToCombatInput,
+    callback: (ack: MapSaveAck) => void
+  ) => void;
 }
 
 // События от сервера к клиенту
@@ -75,6 +156,9 @@ export interface ServerToClientEvents {
   "log:history": (entries: CombatLogEntry[]) => void;
   "log:new": (entry: CombatLogEntry) => void;
   "combat:state": (state: CombatStateView) => void;
+  "actors:state": (actors: ActorView[]) => void;
+  "map:state": (state: MapStateView) => void;
+  "map:ping": (ping: MapPingEvent) => void;
 }
 
 export interface SocketData {

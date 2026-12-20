@@ -1,5 +1,7 @@
 import Fastify from "fastify";
 import { Server } from "socket.io";
+// Импортируем проверенный конфиг — подгружает .env и валидирует переменные
+import { env } from "../config/env";
 import { pool } from "../db/pool";
 import { roll } from "../engine/dice";
 import type {
@@ -14,10 +16,17 @@ import {
   gmRoom,
   registerCombatHandlers,
   sendCombatStateToSocket,
+  setOnCombatChanged,
 } from "./combat";
+import { parseInput, RollCreateSchema, SocketAuthSchema } from "./schemas";
+import { registerActorHandlers, sendActorsStateToSocket } from "./actors";
+import {
+  broadcastMapState,
+  registerMapHandlers,
+  sendMapStateToSocket,
+} from "./map";
 
 
-// Формат «сырой» строки из SQL-запроса (snake_case, как в Postgres)
 type LogRow = {
   id: string;
   event_type: string;
@@ -28,7 +37,6 @@ type LogRow = {
   created_at: Date;
 };
 
-// Переводим строку БД в формат для клиента (camelCase + ISO-дата)
 function toLogEntry(row: LogRow): CombatLogEntry {
   return {
     id: row.id,
@@ -41,35 +49,29 @@ function toLogEntry(row: LogRow): CombatLogEntry {
   };
 }
 
-// Регулярка для базовой проверки UUID (чтобы кривой id от клиента не вызвал ошибку синтаксиса в Postgres)
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-// Fastify обслуживает обычные HTTP-запросы
 const app = Fastify({ logger: true });
 
-// Socket.IO крепится к встроенному HTTP-серверу Fastify (app.server) и сам перехватывает /socket.io/.
-// 4 дженерика дают строгую типизацию: от клиента, к клиенту, межсерверные события (пусто), socket.data.
 const io = new Server<
   ClientToServerEvents,
   ServerToClientEvents,
   Record<string, never>,
   SocketData
 >(app.server, {
-  // На этапе разработки пускаем запросы с любого адреса (позже ограничим доменом фронтенда)
-  cors: { origin: "*" },
+  // Вместо "*" разрешаем только адреса из CORS_ORIGIN в .env
+  cors: { origin: env.corsOrigins },
 });
 
-// Проверка здоровья сервиса и базы
+// Любое изменение HP, состояний, скрытности или очистка боя автоматически обновляют токены на карте
+setOnCombatChanged(async (campaignId) => {
+  await broadcastMapState(io, campaignId);
+});
+
 app.get("/health", async () => {
   await pool.query("SELECT 1");
   return { ok: true };
 });
 
-// Временная dev-ручка: создаёт тестовую кампанию с Мастером и Игроком,
-// чтобы проверять права до написания полноценной авторизации.
 app.post("/api/dev/setup", async () => {
-  // Берём одно выделенное соединение из пула, чтобы транзакция работала корректно
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -97,40 +99,32 @@ app.post("/api/dev/setup", async () => {
       player: { ...playerRes.rows[0], role: "player" as const },
     };
   } catch (err) {
-    // Если упал любой из запросов — откатываем все три вставки
     await client.query("ROLLBACK");
     throw err;
   } finally {
-    // Обязательно возвращаем соединение в пул, иначе сервер исчерпает лимит подключений
     client.release();
   }
 });
 
-// Middleware Socket.IO: выполняется ОДИН раз перед допуском клиента к соединению
+// Middleware Socket.IO: валидируем handshake через общую Zod-схему, роль берём из БД
 io.use(async (socket, next) => {
   try {
-    const rawUserId = socket.handshake.auth?.userId;
-    if (typeof rawUserId !== "string" || !UUID_RE.test(rawUserId)) {
-      return next(new Error("Нужен корректный auth.userId"));
-    }
+    const auth = parseInput(SocketAuthSchema, socket.handshake.auth);
 
-    // Роль ВСЕГДА достаём из БД — клиент может подделать всё что угодно в auth
     const res = await pool.query<{
       id: string;
       campaign_id: string;
       name: string;
       role: "gm" | "player";
-    }>(
-      "SELECT id, campaign_id, name, role FROM users WHERE id = $1",
-      [rawUserId]
-    );
+    }>("SELECT id, campaign_id, name, role FROM users WHERE id = $1", [
+      auth.userId,
+    ]);
 
     const row = res.rows[0];
     if (!row) {
       return next(new Error("Пользователь не найден"));
     }
 
-    // Сохраняем проверенные данные внутри сокета
     socket.data.user = {
       id: row.id,
       campaignId: row.campaign_id,
@@ -138,13 +132,12 @@ io.use(async (socket, next) => {
       role: row.role,
     };
 
-    next(); // Вызов без аргумента = пускаем клиента дальше
+    next();
   } catch (err) {
     next(err instanceof Error ? err : new Error("Ошибка авторизации"));
   }
 });
 
-// Срабатывает на каждое успешное подключение клиента
 io.on("connection", (socket) => {
   const user: SessionUser = socket.data.user;
 
@@ -155,23 +148,21 @@ io.on("connection", (socket) => {
 
   app.log.info({ user: user.name, role: user.role }, "Сокет подключился");
 
-  // Регистрируем обработчики трекера СРАЗУ при подключении (снаружи roll:create),
-  // иначе combat:add не существует, пока кто-то не сделает первый бросок
   registerCombatHandlers(io, socket, user);
+  registerActorHandlers(io, socket, user);
+  registerMapHandlers(io, socket, user);
 
-  // Обработчик бросков стоит рядом с registerCombatHandlers, а не оборачивает его
   socket.on("roll:create", async (input, callback) => {
     const ack = typeof callback === "function" ? callback : () => {};
 
     try {
-      const label =
-        typeof input?.label === "string" && input.label.trim()
-          ? input.label.trim()
-          : "Бросок";
+      // Валидация и trim выполняются по RollCreateSchema
+      const data = parseInput(RollCreateSchema, input);
+      const label = data.label || "Бросок";
+      // Скрытый бросок разрешён только мастеру, даже если клиент прислал isSecret: true
+      const isSecret = user.role === "gm" && data.isSecret === true;
 
-      // Скрытый бросок разрешён только мастеру
-      const isSecret = user.role === "gm" && input?.isSecret === true;
-      const result = roll(String(input?.expression ?? ""));
+      const result = roll(data.expression);
       const payload = { label, result };
 
       const insertRes = await pool.query<{ id: string; created_at: Date }>(
@@ -192,7 +183,6 @@ io.on("connection", (socket) => {
         createdAt: saved.created_at.toISOString(),
       };
 
-      // Секретные броски улетают только в комнату GM
       const target = isSecret
         ? gmRoom(user.campaignId)
         : campaignRoom(user.campaignId);
@@ -210,7 +200,6 @@ io.on("connection", (socket) => {
     app.log.info({ user: user.name, reason }, "Сокет отключился");
   });
 
-  // Подгружаем историю и состояние боя при входе/обновлении вкладки
   void (async () => {
     try {
       const historyRes = await pool.query<LogRow>(
@@ -226,15 +215,15 @@ io.on("connection", (socket) => {
       );
 
       socket.emit("log:history", historyRes.rows.reverse().map(toLogEntry));
-      // Должно быть внутри try, иначе при нормальной работе трекер при F5 оставался бы пустым
       await sendCombatStateToSocket(socket, user);
+      await sendActorsStateToSocket(socket, user);
+      await sendMapStateToSocket(socket, user);
     } catch (err) {
       app.log.error(err, "Не удалось загрузить историю журнала");
     }
   })();
 });
 
-// Корректно закрываем соединения по Ctrl+C (SIGINT) или остановке контейнера (SIGTERM)
 async function shutdown() {
   io.close();
   await app.close();
@@ -249,10 +238,8 @@ process.on("SIGTERM", () => {
   void shutdown();
 });
 
-const PORT = Number(process.env.PORT ?? 3000);
-
-// host: "0.0.0.0" позволяет стучаться к серверу внутри WSL2 из браузера Windows
-app.listen({ port: PORT, host: "0.0.0.0" }).catch((err) => {
+// Порт теперь тоже берётся из проверенного env.ts
+app.listen({ port: env.PORT, host: "0.0.0.0" }).catch((err) => {
   app.log.error(err);
   process.exit(1);
 });
