@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import type { Socket } from "socket.io-client";
 import {
   ABILITIES,
@@ -27,6 +26,11 @@ import type {
   ServerToClientEvents,
   SessionUser,
 } from "../../src/types/events";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import {
+  lssToActorDraft,
+  parseLongStoryShortJson,
+} from "../../src/engine/importLss";
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -81,6 +85,7 @@ export function CharacterSheet({
 
   const [status, setStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   // Поля формы отправки в бой (для GM)
   const [copyCount, setCopyCount] = useState("1");
@@ -137,6 +142,49 @@ export function CharacterSheet({
     });
     setDirty(true);
     setStatus(null);
+  }
+
+  async function handleImportLss(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    // Сбрасываем value, чтобы можно было повторно выбрать тот же файл
+    e.target.value = "";
+    if (!file) return;
+
+    if (
+      dirty &&
+      !window.confirm(
+        "Есть несохранённые изменения. Импортировать новый лист без сохранения?"
+      )
+    ) {
+      return;
+    }
+
+    try {
+      const rawText = await file.text();
+      const parsed = parseLongStoryShortJson(rawText);
+      const imported = lssToActorDraft(parsed);
+
+      setSelectedId(null);
+      setDraft({
+        name: imported.name,
+        kind: "pc",
+        isHidden: false,
+        data: imported.data,
+      });
+      setDirty(true);
+      setStatus({
+        kind: "ok",
+        text: `Импортирован «${imported.name}» из Long Story Short. Проверь поля и нажми «Сохранить *».`,
+      });
+    } catch (err) {
+      setStatus({
+        kind: "err",
+        text:
+          err instanceof Error
+            ? `Ошибка импорта LSS: ${err.message}`
+            : "Не удалось импортировать файл LSS",
+      });
+    }
   }
 
   function selectActor(actor: ActorView) {
@@ -339,6 +387,21 @@ export function CharacterSheet({
               </button>
             </>
           )}
+          <button
+            type="button"
+            className="chip"
+            onClick={() => importInputRef.current?.click()}
+            title="Загрузить JSON-файл персонажа из Long Story Short"
+          >
+            Импорт LSS
+          </button>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            onChange={(e) => void handleImportLss(e)}
+          />
         </div>
 
         <div className="actor-list">
