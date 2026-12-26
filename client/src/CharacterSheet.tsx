@@ -31,6 +31,7 @@ import {
   lssToActorDraft,
   parseLongStoryShortJson,
 } from "../../src/engine/importLss";
+import { mirrorRemoteImage, uploadImageFile } from "./upload";
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -86,6 +87,8 @@ export function CharacterSheet({
   const [status, setStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const portraitInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingPortrait, setUploadingPortrait] = useState(false);
 
   // Поля формы отправки в бой (для GM)
   const [copyCount, setCopyCount] = useState("1");
@@ -163,7 +166,21 @@ export function CharacterSheet({
       const rawText = await file.text();
       const parsed = parseLongStoryShortJson(rawText);
       const imported = lssToActorDraft(parsed);
-
+      let mirroredLocally = false;
+      if (imported.data.portraitUrl) {
+        try {
+          const parsedAvatar = new URL(imported.data.portraitUrl);
+          if (parsedAvatar.hostname.toLowerCase() === "hotbox.longstoryshort.app") {
+            imported.data.portraitUrl = await mirrorRemoteImage(
+              imported.data.portraitUrl,
+              currentUser.id
+            );
+            mirroredLocally = true;
+          }
+        } catch {
+          // Оставляем внешнюю ссылку как запасной вариант
+        }
+      }
       setSelectedId(null);
       setDraft({
         name: imported.name,
@@ -174,7 +191,7 @@ export function CharacterSheet({
       setDirty(true);
       setStatus({
         kind: "ok",
-        text: `Импортирован «${imported.name}» из Long Story Short. Проверь поля и нажми «Сохранить *».`,
+        text: `Импортирован «${imported.name}» из Long Story Short${mirroredLocally ? " (аватар сохранён локально)" : ""}. Проверь поля и нажми «Сохранить *».`,
       });
     } catch (err) {
       setStatus({
@@ -195,6 +212,30 @@ export function CharacterSheet({
     setDraft(actorToDraft(actor));
     setDirty(false);
     setStatus(null);
+  }
+
+  async function handleUploadPortrait(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !canEdit) return;
+
+    setUploadingPortrait(true);
+    setStatus(null);
+    try {
+      const url = await uploadImageFile(file, currentUser.id);
+      updateData((d) => ({ ...d, portraitUrl: url }));
+      setStatus({
+        kind: "ok",
+        text: "Портрет загружен. Нажми «Сохранить *», чтобы закрепить его.",
+      });
+    } catch (err) {
+      setStatus({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Ошибка загрузки портрета",
+      });
+    } finally {
+      setUploadingPortrait(false);
+    }
   }
 
   async function handleSave() {
@@ -644,19 +685,38 @@ export function CharacterSheet({
               >
                 Инициатива {formatMod(getAbilityMod(draft.data.abilities.dex))}
               </button>
-              <label className="row muted" style={{ flex: 1, minWidth: "180px" }}>
-                Портрет URL
-                <input
-                  type="text"
-                  disabled={!canEdit}
-                  value={draft.data.portraitUrl ?? ""}
-                  onChange={(e) =>
-                    updateData((d) => ({ ...d, portraitUrl: e.target.value }))
-                  }
-                  placeholder="https://..."
-                  style={{ flex: 1, minWidth: "120px" }}
-                />
-              </label>
+              <label className="row muted" style={{ flex: 1, minWidth: "150px" }}>
+                  Портрет URL
+                  <input
+                    type="text"
+                    disabled={!canEdit}
+                    value={draft.data.portraitUrl ?? ""}
+                    onChange={(e) =>
+                      updateData((d) => ({ ...d, portraitUrl: e.target.value }))
+                    }
+                    placeholder="https://... или файл справа"
+                    style={{ flex: 1, minWidth: "100px" }}
+                  />
+                </label>
+              {canEdit && (
+                  <>
+                    <button
+                      type="button"
+                      className="chip"
+                      disabled={uploadingPortrait}
+                      onClick={() => portraitInputRef.current?.click()}
+                    >
+                      {uploadingPortrait ? "..." : "Загрузить"}
+                    </button>
+                    <input
+                      ref={portraitInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      style={{ display: "none" }}
+                      onChange={(e) => void handleUploadPortrait(e)}
+                    />
+                  </>
+                )}
             </div>
 
             {/* HP, кости хитов и отдых */}
@@ -960,6 +1020,36 @@ export function CharacterSheet({
                       />
                       БМ
                     </label>
+                    
+                    <label className="row muted" title="Плоский/магический бонус к попаданию (+1, +2, +3)">
+                      +
+                      <input
+                        type="number"
+                        min="-10"
+                        max="20"
+                        disabled={!canEdit}
+                        className="num-input"
+                        style={{ width: "48px" }}
+                        value={atk.bonusFlat}
+                        onChange={(e) =>
+                          updateData((d) => ({
+                            ...d,
+                            attacks: (d.attacks ?? []).map((a) =>
+                              a.id === atk.id
+                                ? {
+                                    ...a,
+                                    bonusFlat: Math.min(
+                                      20,
+                                      Math.max(-10, Math.floor(Number(e.target.value) || 0))
+                                    ),
+                                  }
+                                : a
+                            ),
+                          }))
+                        }
+                      />
+                    </label>
+
                     <input
                       type="text"
                       disabled={!canEdit}

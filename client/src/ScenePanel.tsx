@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useRef, useState, type ChangeEvent } from "react";
 import type { Socket } from "socket.io-client";
+import type { CombatStateView } from "../../src/types/combat";
 import type { ActorView } from "../../src/types/dnd";
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from "../../src/types/events";
 import type { MapStateView } from "../../src/types/map";
-import type { CombatStateView } from "../../src/types/combat";
+import { uploadImageFile } from "./upload";
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -14,6 +15,7 @@ type Props = {
   socket: TypedSocket | null;
   connected: boolean;
   isGm: boolean;
+  currentUserId: string;
   mapState: MapStateView | null;
   actors: ActorView[];
   selectedTokenId: string | null;
@@ -25,6 +27,7 @@ export function ScenePanel({
   socket,
   connected,
   isGm,
+  currentUserId,
   mapState,
   actors,
   selectedTokenId,
@@ -32,6 +35,7 @@ export function ScenePanel({
   combatState,
 }: Props) {
   const [status, setStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [uploading, setUploading] = useState(false);
 
   // Форма создания сцены
   const [sceneName, setSceneName] = useState("Подземелье");
@@ -45,31 +49,69 @@ export function ScenePanel({
   const [tokenName, setTokenName] = useState("Гоблин");
   const [sizeCells, setSizeCells] = useState("1");
   const [tokenColor, setTokenColor] = useState("#ef4444");
+  const [tokenImageUrl, setTokenImageUrl] = useState("");
   const [tokenHidden, setTokenHidden] = useState(false);
+
+  const newBgInputRef = useRef<HTMLInputElement | null>(null);
+  const activeBgInputRef = useRef<HTMLInputElement | null>(null);
+  const newTokenImgInputRef = useRef<HTMLInputElement | null>(null);
+  const existingTokenImgInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadTargetTokenIdRef = useRef<string | null>(null);
 
   const scenes = mapState?.scenes ?? [];
   const activeScene = scenes.find((s) => s.id === mapState?.activeSceneId) ?? null;
   const tokens = mapState?.tokens ?? [];
   const disabled = !socket || !connected;
 
-  async function runAck(promise: Promise<{ ok: true } | { ok: false; error: string }>, okText?: string) {
+  async function runAck(
+    promise: Promise<{ ok: true } | { ok: false; error: string }>,
+    okText?: string
+  ): Promise<boolean> {
     try {
       const ack = await promise;
       if (!ack.ok) {
         setStatus({ kind: "err", text: ack.error });
-      } else if (okText) {
+        return false;
+      }
+      if (okText) {
         setStatus({ kind: "ok", text: okText });
       } else {
         setStatus(null);
       }
+      return true;
     } catch {
       setStatus({ kind: "err", text: "Нет ответа от сервера" });
+      return false;
+    }
+  }
+
+  async function handleUpload(
+    e: ChangeEvent<HTMLInputElement>,
+    onDone: (url: string) => Promise<void> | void
+  ) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setUploading(true);
+    setStatus(null);
+    try {
+      console.log("[ScenePanel] currentUserId =", currentUserId);
+      const url = await uploadImageFile(file, currentUserId);
+      await onDone(url);
+    } catch (err) {
+      setStatus({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Ошибка загрузки изображения",
+      });
+    } finally {
+      setUploading(false);
     }
   }
 
   async function handleCreateScene() {
     if (!socket || disabled) return;
-    await runAck(
+    const ok = await runAck(
       socket.timeout(4000).emitWithAck("scene:save", {
         name: sceneName,
         widthCells: Math.floor(Number(widthCells) || 20),
@@ -80,12 +122,13 @@ export function ScenePanel({
       }),
       "Сцена создана и активирована"
     );
+    if (ok) setBgUrl("");
   }
 
   async function handleSpawnToken() {
     if (!socket || disabled || !activeScene) return;
     const selectedActor = actors.find((a) => a.id === actorId);
-    await runAck(
+    const ok = await runAck(
       socket.timeout(4000).emitWithAck("token:create", {
         sceneId: activeScene.id,
         actorId: selectedActor ? selectedActor.id : null,
@@ -94,10 +137,12 @@ export function ScenePanel({
         y: 1,
         sizeCells: Math.min(4, Math.max(1, Number(sizeCells) || 1)),
         color: selectedActor ? undefined : tokenColor,
+        imageUrl: tokenImageUrl.trim() || undefined,
         isHidden: tokenHidden,
       }),
       "Токен добавлен на карту"
     );
+    if (ok) setTokenImageUrl("");
   }
 
   if (!isGm) {
@@ -118,6 +163,28 @@ export function ScenePanel({
       {status && (
         <p className={status.kind === "err" ? "error" : "status-ok"}>{status.text}</p>
       )}
+
+      {/* Скрытый инпут для замены картинки существующего токена */}
+      <input
+        ref={existingTokenImgInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const targetId = uploadTargetTokenIdRef.current;
+          uploadTargetTokenIdRef.current = null;
+          if (!targetId || !socket) return;
+          void handleUpload(e, (url) =>
+            runAck(
+              socket.timeout(4000).emitWithAck("token:update", {
+                tokenId: targetId,
+                imageUrl: url,
+              }),
+              "Картинка токена обновлена"
+            ).then(() => undefined)
+          );
+        }}
+      />
 
       {/* Список сцен */}
       <div className="sheet-subbox form">
@@ -148,6 +215,42 @@ export function ScenePanel({
             </button>
           </div>
         ))}
+
+        {activeScene && (
+          <div className="row">
+            <button
+              type="button"
+              className="chip"
+              disabled={disabled || uploading}
+              onClick={() => activeBgInputRef.current?.click()}
+            >
+              {uploading ? "Загрузка..." : "Загрузить фон активной сцены"}
+            </button>
+            <input
+              ref={activeBgInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                if (!socket || !activeScene) return;
+                void handleUpload(e, (url) =>
+                  runAck(
+                    socket.timeout(4000).emitWithAck("scene:save", {
+                      id: activeScene.id,
+                      name: activeScene.name,
+                      widthCells: activeScene.widthCells,
+                      heightCells: activeScene.heightCells,
+                      gridPx: activeScene.gridPx,
+                      backgroundUrl: url,
+                      setActive: true,
+                    }),
+                    "Фон активной сцены обновлён"
+                  ).then(() => undefined)
+                );
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Создание новой сцены */}
@@ -200,13 +303,36 @@ export function ScenePanel({
             />
           </label>
         </div>
-        <input
-          type="text"
-          value={bgUrl}
-          onChange={(e) => setBgUrl(e.target.value)}
-          placeholder="URL фона (https://... или /maps/cave.webp)"
-        />
-        <button type="submit" disabled={disabled || !sceneName.trim()}>
+        <div className="row">
+          <input
+            type="text"
+            value={bgUrl}
+            onChange={(e) => setBgUrl(e.target.value)}
+            placeholder="URL фона или кнопка справа"
+            style={{ flex: 1, minWidth: "120px" }}
+          />
+          <button
+            type="button"
+            className="chip"
+            disabled={disabled || uploading}
+            onClick={() => newBgInputRef.current?.click()}
+          >
+            {uploading ? "..." : "Файл"}
+          </button>
+          <input
+            ref={newBgInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            style={{ display: "none" }}
+            onChange={(e) =>
+              void handleUpload(e, (url) => {
+                setBgUrl(url);
+                setStatus({ kind: "ok", text: "Фон загружен, нажми «Создать сцену»" });
+              })
+            }
+          />
+        </div>
+        <button type="submit" disabled={disabled || uploading || !sceneName.trim()}>
           Создать сцену
         </button>
       </form>
@@ -271,6 +397,36 @@ export function ScenePanel({
           </select>
 
           <div className="row">
+            <input
+              type="text"
+              value={tokenImageUrl}
+              onChange={(e) => setTokenImageUrl(e.target.value)}
+              placeholder="Картинка токена (необязательно)"
+              style={{ flex: 1, minWidth: "120px" }}
+            />
+            <button
+              type="button"
+              className="chip"
+              disabled={disabled || uploading}
+              onClick={() => newTokenImgInputRef.current?.click()}
+            >
+              {uploading ? "..." : "Файл"}
+            </button>
+            <input
+              ref={newTokenImgInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              style={{ display: "none" }}
+              onChange={(e) =>
+                void handleUpload(e, (url) => {
+                  setTokenImageUrl(url);
+                  setStatus({ kind: "ok", text: "Картинка токена загружена" });
+                })
+              }
+            />
+          </div>
+
+          <div className="row">
             {!actorId && (
               <>
                 <input
@@ -309,7 +465,7 @@ export function ScenePanel({
             <button
               type="button"
               className="chip chip--primary"
-              disabled={disabled || (!actorId && !tokenName.trim())}
+              disabled={disabled || uploading || (!actorId && !tokenName.trim())}
               onClick={() => void handleSpawnToken()}
             >
               + Токен
@@ -347,6 +503,19 @@ export function ScenePanel({
                     <button
                       type="button"
                       className="chip"
+                      disabled={disabled || uploading}
+                      title="Загрузить картинку токена"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        uploadTargetTokenIdRef.current = t.id;
+                        existingTokenImgInputRef.current?.click();
+                      }}
+                    >
+                      🖼
+                    </button>
+                    <button
+                      type="button"
+                      className="chip"
                       disabled={disabled}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -378,10 +547,7 @@ export function ScenePanel({
                   </div>
 
                   {/* Привязка к трекеру боя */}
-                  <div
-                    className="row"
-                    onClick={(e) => e.stopPropagation()}
-                  >
+                  <div className="row" onClick={(e) => e.stopPropagation()}>
                     <select
                       className="cond-select"
                       style={{ flex: 1, minWidth: "120px" }}

@@ -6,6 +6,28 @@ const UUID_RE =
 // Регулярка вместо z.string().uuid() — одинаково работает без предупреждений в Zod v3 и v4
 export const UuidSchema = z.string().regex(UUID_RE, "Некорректный UUID");
 
+// Разрешаем пустую строку, относительный путь с одного "/" (например, /uploads/...)
+// и абсолютные http:// / https:// ссылки (запрещаем "//", пробелы и javascript:)
+const SafeImageUrlSchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine(
+    (val) => {
+      if (val === "") return true;
+      if (val.startsWith("/") && !val.startsWith("//")) {
+        return !/[\s\\]/.test(val);
+      }
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    },
+    "Ссылка на изображение должна начинаться с http://, https:// или /"
+  );
+
 // Авторизация при рукопожатии WebSocket
 export const SocketAuthSchema = z.object({
   userId: UuidSchema,
@@ -216,15 +238,7 @@ export const ActorDataSchema = z.object({
     })
     .optional(),
   // Запрещаем схемы вроде javascript: — только пустая строка или http/https
-  portraitUrl: z
-    .string()
-    .trim()
-    .max(500)
-    .refine(
-      (val) => val === "" || /^https?:\/\//i.test(val),
-      "Ссылка на портрет должна начинаться с http:// или https://"
-    )
-    .optional(),
+  portraitUrl: SafeImageUrlSchema.optional(),
 });
 
 export const ActorSaveSchema = z.object({
@@ -287,7 +301,7 @@ export const SceneSaveSchema = z.object({
   widthCells: z.number().int().min(5, "Минимум 5 клеток").max(100, "Максимум 100"),
   heightCells: z.number().int().min(5, "Минимум 5 клеток").max(100, "Максимум 100"),
   gridPx: z.number().int().min(24, "От 24 px").max(200, "До 200 px"),
-  backgroundUrl: MapImageUrlSchema,
+  backgroundUrl: SafeImageUrlSchema.nullable().optional(),
   setActive: z.boolean().optional(),
 });
 
@@ -311,7 +325,7 @@ export const TokenCreateSchema = z.object({
   hpCurrent: z.number().int().min(0).max(9999).nullable().optional(),
   hpMax: z.number().int().min(1).max(9999).nullable().optional(),
   color: HexColorSchema.optional(),
-  imageUrl: MapImageUrlSchema,
+  imageUrl: SafeImageUrlSchema.nullable().optional(),
   isHidden: z.boolean().optional(),
 });
 
@@ -327,7 +341,7 @@ export const TokenUpdateSchema = z.object({
   sizeCells: z.number().int().min(1).max(4).optional(),
   color: HexColorSchema.optional(),
   isHidden: z.boolean().optional(),
-  imageUrl: MapImageUrlSchema,
+  imageUrl: SafeImageUrlSchema.nullable().optional(),
   hpCurrent: z.number().int().min(0).max(9999).nullable().optional(),
   hpMax: z.number().int().min(1).max(9999).nullable().optional(),
 });

@@ -25,7 +25,7 @@ import {
   registerMapHandlers,
   sendMapStateToSocket,
 } from "./map";
-
+import { registerUploadRoutes } from "./upload";
 
 type LogRow = {
   id: string;
@@ -50,6 +50,8 @@ function toLogEntry(row: LogRow): CombatLogEntry {
 }
 
 const app = Fastify({ logger: true });
+
+registerUploadRoutes(app);
 
 const io = new Server<
   ClientToServerEvents,

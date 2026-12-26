@@ -896,9 +896,11 @@ export function registerMapHandlers(
         const ac = actorData ? actorData.ac : null;
         const dexMod = actorData ? getAbilityMod(actorData.abilities.dex) : 0;
 
+        const initiativeExpr =
+          dexMod === 0 ? "1d20" : `1d20${dexMod > 0 ? "+" : ""}${dexMod}`;
         const initiative =
           data.initiativeMode === "roll"
-            ? roll(`1d20${dexMod >= 0 ? "+" : ""}${dexMod}`).total
+            ? roll(initiativeExpr).total
             : data.initiative ?? 10;
 
         const combat = await ensureCombat(user.campaignId, client);

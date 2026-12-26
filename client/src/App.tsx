@@ -562,6 +562,7 @@ export function App() {
           minWidth={310}
         >
           <ScenePanel
+            currentUserId={currentUser.id}
             socket={socketRef.current}
             connected={connected}
             isGm={isGm}
