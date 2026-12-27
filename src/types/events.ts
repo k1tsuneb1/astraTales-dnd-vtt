@@ -21,13 +21,36 @@ import type {
   TokenToCombatInput,
 } from "./map";
 
-
-
 export type SessionUser = {
   id: string;
   campaignId: string;
   name: string;
   role: UserRole;
+};
+
+export type RollKind = "generic" | "attack" | "damage";
+export type AttackOutcome = "crit" | "hit" | "miss" | "fumble" | "unknown";
+
+export type AttackCheckMeta = {
+  targetCombatantId: string;
+  targetName: string;
+  targetKind: ActorKind;
+  // Для игроков у NPC/монстров AC скрывается (null прямо с сервера)
+  targetAc: number | null;
+  naturalRoll: number | null;
+  outcome: AttackOutcome;
+};
+
+export type DamageRollMeta = {
+  targetCombatantId: string | null;
+  targetName: string | null;
+  damageType?: string;
+};
+
+export type RollCreateMeta = {
+  rollKind?: RollKind;
+  targetCombatantId?: string | null;
+  damageType?: string;
 };
 
 export type CombatLogEntry = {
@@ -39,6 +62,9 @@ export type CombatLogEntry = {
   payload: {
     label: string;
     result: RollResult;
+    rollKind?: RollKind;
+    attackCheck?: AttackCheckMeta;
+    damageMeta?: DamageRollMeta;
   };
   createdAt: string;
 };
@@ -50,7 +76,14 @@ export type RollAck =
 // События от клиента к серверу
 export interface ClientToServerEvents {
   "roll:create": (
-    input: { expression: string; label?: string; isSecret?: boolean },
+    input: {
+      expression: string;
+      label?: string;
+      isSecret?: boolean;
+      rollKind?: RollKind;
+      targetCombatantId?: string | null;
+      damageType?: string;
+    },
     callback: (ack: RollAck) => void
   ) => void;
   "combat:add": (
@@ -89,6 +122,7 @@ export interface ClientToServerEvents {
     callback: (ack: SimpleAck) => void
   ) => void;
   "combat:clear": (callback: (ack: SimpleAck) => void) => void;
+  "combat:undo": (callback: (ack: SimpleAck) => void) => void;
   "actor:save": (
     input: ActorSaveInput,
     callback: (ack: ActorSaveAck) => void

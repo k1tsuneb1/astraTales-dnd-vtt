@@ -90,7 +90,35 @@ export type MapPingEvent = {
   userName: string;
 };
 
-export type MapTool = "select" | "ruler" | "ping" | "fog-hide" | "fog-reveal";
+export type MapTool =
+  | "select"
+  | "ruler"
+  | "template"
+  | "ping"
+  | "fog-hide"
+  | "fog-reveal";
+
+export type TemplateShape = "circle" | "cone" | "cube" | "line";
+export type FogShape = "brush" | "rect";
+
+export type TemplateConfig = {
+  shape: TemplateShape;
+  sizeFt: number;
+  lineWidthFt: number;
+};
+
+export type PlacedTemplate = {
+  id: string;
+  shape: TemplateShape;
+  // Координаты в клетках (дробные), чтобы не съезжали при смене gridPx
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  sizeFt: number;
+  lineWidthFt: number;
+  color: string;
+};
 
 export type MapSaveAck =
   | { ok: true; id: string }

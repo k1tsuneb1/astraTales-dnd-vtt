@@ -8,7 +8,16 @@ import {
   Text,
   Texture,
 } from "pixi.js";
-import type { MapPingEvent, MapTool, SceneView, TokenView } from "../../src/types/map";
+import type {
+  FogShape,
+  MapPingEvent,
+  MapTool,
+  PlacedTemplate,
+  SceneView,
+  TemplateConfig,
+  TemplateShape,
+  TokenView,
+} from "../../src/types/map";
 
 type Props = {
   scene: SceneView | null;
@@ -16,13 +25,20 @@ type Props = {
   isGm: boolean;
   tool: MapTool;
   selectedTokenId: string | null;
+  targetCombatantId: string | null;
+  activeCombatantId: string | null;
+  fogShape: FogShape;
+  fogBrushSize: number;
+  templateConfig: TemplateConfig;
+  placedTemplates: PlacedTemplate[];
   resetSignal: number;
   incomingPing: { seq: number; ping: MapPingEvent } | null;
   onSelectToken: (tokenId: string | null) => void;
+  onSelectTarget: (combatantId: string | null) => void;
   onMoveToken: (tokenId: string, x: number, y: number) => void;
   onFogBatch: (sceneId: string, mode: "add" | "remove", cells: string[]) => void;
   onPing: (sceneId: string, xCells: number, yCells: number) => void;
-  activeCombatantId: string | null;
+  onAddTemplate: (tpl: PlacedTemplate) => void;
 };
 
 type ActivePing = {
@@ -33,6 +49,13 @@ type ActivePing = {
   color: number;
   age: number;
   duration: number;
+};
+
+const TEMPLATE_COLORS: Record<TemplateShape, string> = {
+  circle: "#f97316",
+  cone: "#f59e0b",
+  cube: "#38bdf8",
+  line: "#a855f7",
 };
 
 function parseHex(hex: string, fallback = 0x4ade80): number {
@@ -48,49 +71,205 @@ function initialsOf(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
+function clampCell(val: number, max: number): number {
+  return Math.max(0, Math.min(Math.max(0, max - 1), val));
+}
+
+function makeId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function templateVertices(
+  shape: Exclude<TemplateShape, "circle">,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  sizeFt: number,
+  lineWidthFt: number,
+  gridPx: number
+): { points: number[]; labelX: number; labelY: number; text: string } {
+  const px = x1 * gridPx;
+  const py = y1 * gridPx;
+  let dx = (x2 - x1) * gridPx;
+  let dy = (y2 - y1) * gridPx;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.001) {
+    dx = 1;
+    dy = 0;
+  } else {
+    dx /= dist;
+    dy /= dist;
+  }
+  const perpX = -dy;
+  const perpY = dx;
+  const len = (sizeFt / 5) * gridPx;
+
+  if (shape === "cone") {
+    // В D&D 5e ширина основания конуса на дистанции L равна L
+    const halfW = len / 2;
+    const bx = px + dx * len;
+    const by = py + dy * len;
+    return {
+      points: [
+        px,
+        py,
+        bx + perpX * halfW,
+        by + perpY * halfW,
+        bx - perpX * halfW,
+        by - perpY * halfW,
+      ],
+      labelX: px + dx * len * 0.62,
+      labelY: py + dy * len * 0.62,
+      text: `Конус ${sizeFt} фт`,
+    };
+  }
+
+  const halfW = shape === "cube" ? len / 2 : ((lineWidthFt / 5) * gridPx) / 2;
+  const ex = px + dx * len;
+  const ey = py + dy * len;
+  return {
+    points: [
+      px + perpX * halfW,
+      py + perpY * halfW,
+      ex + perpX * halfW,
+      ey + perpY * halfW,
+      ex - perpX * halfW,
+      ey - perpY * halfW,
+      px - perpX * halfW,
+      py - perpY * halfW,
+    ],
+    labelX: (px + ex) / 2,
+    labelY: (py + ey) / 2,
+    text:
+      shape === "cube"
+        ? `Куб ${sizeFt} фт`
+        : `Линия ${sizeFt}×${lineWidthFt} фт`,
+  };
+}
+
+function drawTemplateOn(
+  gfx: Graphics,
+  label: Text,
+  tpl: Omit<PlacedTemplate, "id">,
+  gridPx: number
+) {
+  const color = parseHex(tpl.color, 0xf97316);
+  gfx.clear();
+
+  if (tpl.shape === "circle") {
+    const cx = tpl.x1 * gridPx;
+    const cy = tpl.y1 * gridPx;
+    const r = (tpl.sizeFt / 5) * gridPx;
+    gfx
+      .circle(cx, cy, r)
+      .fill({ color, alpha: 0.22 })
+      .stroke({ width: 2.5, color, alpha: 0.92 })
+      .circle(cx, cy, 4.5)
+      .fill({ color, alpha: 0.95 });
+    label.text = `Сфера R${tpl.sizeFt} фт`;
+    label.x = cx;
+    label.y = cy;
+    return;
+  }
+
+  const geom = templateVertices(
+    tpl.shape,
+    tpl.x1,
+    tpl.y1,
+    tpl.x2,
+    tpl.y2,
+    tpl.sizeFt,
+    tpl.lineWidthFt,
+    gridPx
+  );
+  gfx
+    .poly(geom.points)
+    .fill({ color, alpha: 0.22 })
+    .stroke({ width: 2.5, color, alpha: 0.92 })
+    .circle(tpl.x1 * gridPx, tpl.y1 * gridPx, 4.5)
+    .fill({ color, alpha: 0.95 });
+  label.text = geom.text;
+  label.x = geom.labelX;
+  label.y = geom.labelY;
+}
+
 export function MapCanvas({
   scene,
   tokens,
   isGm,
   tool,
   selectedTokenId,
+  targetCombatantId,
+  activeCombatantId,
+  fogShape,
+  fogBrushSize,
+  templateConfig,
+  placedTemplates,
   resetSignal,
   incomingPing,
   onSelectToken,
+  onSelectTarget,
   onMoveToken,
   onFogBatch,
   onPing,
-  activeCombatantId
+  onAddTemplate,
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
 
-  // Рефы позволяют не пересоздавать Pixi Application при каждом обновлении пропсов
   const sceneRef = useRef<SceneView | null>(scene);
   const tokensRef = useRef<TokenView[]>(tokens);
   const isGmRef = useRef(isGm);
   const toolRef = useRef<MapTool>(tool);
   const selectedIdRef = useRef<string | null>(selectedTokenId);
+  const targetCombatantIdRef = useRef<string | null>(targetCombatantId);
   const activeCombatantIdRef = useRef<string | null>(activeCombatantId);
-  activeCombatantIdRef.current = activeCombatantId;
-  const callbacksRef = useRef({ onSelectToken, onMoveToken, onFogBatch, onPing });
+  const fogShapeRef = useRef<FogShape>(fogShape);
+  const fogBrushSizeRef = useRef<number>(fogBrushSize);
+  const templateConfigRef = useRef<TemplateConfig>(templateConfig);
+  const placedTemplatesRef = useRef<PlacedTemplate[]>(placedTemplates);
+  const callbacksRef = useRef({
+    onSelectToken,
+    onSelectTarget,
+    onMoveToken,
+    onFogBatch,
+    onPing,
+    onAddTemplate,
+  });
 
   sceneRef.current = scene;
   tokensRef.current = tokens;
   isGmRef.current = isGm;
   toolRef.current = tool;
   selectedIdRef.current = selectedTokenId;
-  callbacksRef.current = { onSelectToken, onMoveToken, onFogBatch, onPing };
+  targetCombatantIdRef.current = targetCombatantId;
+  activeCombatantIdRef.current = activeCombatantId;
+  fogShapeRef.current = fogShape;
+  fogBrushSizeRef.current = fogBrushSize;
+  templateConfigRef.current = templateConfig;
+  placedTemplatesRef.current = placedTemplates;
+  callbacksRef.current = {
+    onSelectToken,
+    onSelectTarget,
+    onMoveToken,
+    onFogBatch,
+    onPing,
+    onAddTemplate,
+  };
 
-  // Ссылка на функции перерисовки, создаваемые внутри эффекта инициализации Pixi
   const apiRef = useRef<{
     redrawScene: () => void;
     redrawTokens: () => void;
     redrawFog: (previewSet?: Set<string>) => void;
+    redrawTemplates: () => void;
+    clearToolPreview: () => void;
     centerView: () => void;
     spawnPing: (ping: MapPingEvent) => void;
   } | null>(null);
 
-  // Для автоматического центрирования только при смене сцены
   const lastCenteredSceneIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -112,8 +291,6 @@ export function MapCanvas({
         resolution: window.devicePixelRatio || 1,
       });
 
-      // Защита от двойного монтирования в React StrictMode:
-      // если компонент размонтировался, пока шёл app.init(), сразу уничтожаем инстанс
       if (cancelled) {
         app.destroy(true, { children: true });
         return;
@@ -126,13 +303,41 @@ export function MapCanvas({
       const world = new Container();
       const bgLayer = new Container();
       const gridLayer = new Graphics();
+      const templatesLayer = new Container();
+      const templatePreviewLayer = new Container();
       const tokensLayer = new Container();
       const fogLayer = new Graphics();
+      const fogPreviewGfx = new Graphics();
       const rulerLayer = new Container();
       const pingsLayer = new Container();
 
-      world.addChild(bgLayer, gridLayer, tokensLayer, fogLayer, rulerLayer, pingsLayer);
+      world.addChild(
+        bgLayer,
+        gridLayer,
+        templatesLayer,
+        templatePreviewLayer,
+        tokensLayer,
+        fogLayer,
+        fogPreviewGfx,
+        rulerLayer,
+        pingsLayer
+      );
       app.stage.addChild(world);
+
+      const previewTplGfx = new Graphics();
+      const previewTplLabel = new Text({
+        text: "",
+        style: {
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 13,
+          fontWeight: "700",
+          fill: 0xffffff,
+          stroke: { color: 0x090b10, width: 4 },
+        },
+      });
+      previewTplLabel.anchor.set(0.5);
+      templatePreviewLayer.addChild(previewTplGfx, previewTplLabel);
+      templatePreviewLayer.visible = false;
 
       // Кэш текстур для фонов и портретов токенов
       const textureCache = new Map<string, Texture>();
@@ -169,7 +374,6 @@ export function MapCanvas({
         textureCache.clear();
       };
 
-      // Массив активных контейнеров токенов для быстрого hit-test при клике
       const tokenNodes = new Map<string, Container>();
       const activePings: ActivePing[] = [];
 
@@ -180,7 +384,10 @@ export function MapCanvas({
         const mapH = sc.heightCells * sc.gridPx;
         const viewW = Math.max(100, app.screen.width);
         const viewH = Math.max(100, app.screen.height);
-        const scale = Math.min(1.25, Math.max(0.28, Math.min((viewW - 120) / mapW, (viewH - 140) / mapH)));
+        const scale = Math.min(
+          1.25,
+          Math.max(0.28, Math.min((viewW - 120) / mapW, (viewH - 140) / mapH))
+        );
         world.scale.set(scale);
         world.x = (viewW - mapW * scale) / 2;
         world.y = (viewH - mapH * scale) / 2;
@@ -196,7 +403,6 @@ export function MapCanvas({
         const mapW = sc.widthCells * sc.gridPx;
         const mapH = sc.heightCells * sc.gridPx;
 
-        // Подложка поля (работает и без фоновой картинки)
         const base = new Graphics().rect(0, 0, mapW, mapH).fill({ color: 0x131824 });
         bgLayer.addChild(base);
 
@@ -210,7 +416,6 @@ export function MapCanvas({
           }
         }
 
-        // Вертикальные и горизонтальные линии сетки (PixiJS v8 API)
         for (let x = 0; x <= sc.widthCells; x++) {
           gridLayer.moveTo(x * sc.gridPx, 0).lineTo(x * sc.gridPx, mapH);
         }
@@ -219,8 +424,32 @@ export function MapCanvas({
         }
         gridLayer.stroke({ width: 1, color: 0x94a3b8, alpha: 0.22 });
 
-        // Внешняя рамка карты
         gridLayer.rect(0, 0, mapW, mapH).stroke({ width: 3, color: 0x475569, alpha: 0.8 });
+      }
+
+      function redrawTemplates() {
+        templatesLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+        const sc = sceneRef.current;
+        if (!sc) return;
+
+        for (const tpl of placedTemplatesRef.current) {
+          const holder = new Container();
+          const gfx = new Graphics();
+          const label = new Text({
+            text: "",
+            style: {
+              fontFamily: "system-ui, sans-serif",
+              fontSize: 13,
+              fontWeight: "700",
+              fill: 0xffffff,
+              stroke: { color: 0x090b10, width: 4 },
+            },
+          });
+          label.anchor.set(0.5);
+          drawTemplateOn(gfx, label, tpl, sc.gridPx);
+          holder.addChild(gfx, label);
+          templatesLayer.addChild(holder);
+        }
       }
 
       function redrawFog(previewOverride?: Set<string>) {
@@ -239,7 +468,6 @@ export function MapCanvas({
           fogLayer.rect(x * sc.gridPx, y * sc.gridPx, sc.gridPx, sc.gridPx);
         }
 
-        // GM видит сквозь туман, игроки видят сплошную темноту
         fogLayer.fill({
           color: 0x07090e,
           alpha: isGmRef.current ? 0.5 : 1,
@@ -261,17 +489,21 @@ export function MapCanvas({
           const isActiveTurn =
             activeCombatantIdRef.current !== null &&
             token.combatantId === activeCombatantIdRef.current;
+          const isTarget =
+            targetCombatantIdRef.current !== null &&
+            token.combatantId === targetCombatantIdRef.current;
 
           const container = new Container();
           container.x = token.x * sc.gridPx + sizePx / 2;
           container.y = token.y * sc.gridPx + sizePx / 2;
           container.alpha = token.isHidden ? 0.55 : 1;
 
-          // Тень и кольцо выделения
           const base = new Graphics();
           base.circle(0, 3, radius).fill({ color: 0x000000, alpha: 0.35 });
           if (isSelected) {
-            base.circle(0, 0, radius + 6).stroke({ width: 3, color: 0xa78bfa, alpha: 0.95 });
+            base
+              .circle(0, 0, radius + 6)
+              .stroke({ width: 3, color: 0xa78bfa, alpha: 0.95 });
           }
           if (isActiveTurn) {
             base
@@ -280,16 +512,33 @@ export function MapCanvas({
               .circle(0, 0, radius + 10)
               .stroke({ width: 3.5, color: 0xfbbf24, alpha: 0.95 });
           }
+          if (isTarget) {
+            const tR = isActiveTurn ? radius + 16 : radius + 9;
+            base
+              .circle(0, 0, tR)
+              .stroke({ width: 3, color: 0xef4444, alpha: 0.95 })
+              .moveTo(-tR - 5, 0)
+              .lineTo(-tR + 4, 0)
+              .moveTo(tR - 4, 0)
+              .lineTo(tR + 5, 0)
+              .moveTo(0, -tR - 5)
+              .lineTo(0, -tR + 4)
+              .moveTo(0, tR - 4)
+              .lineTo(0, tR + 5)
+              .stroke({ width: 2.5, color: 0xef4444, alpha: 0.95 });
+          }
           base.circle(0, 0, radius).fill({ color: 0x1e2433 });
           container.addChild(base);
 
-          // Портрет внутри круглой маски (или инициалы, если URL пуст/не загружен)
           let hasPortrait = false;
           if (token.imageUrl) {
             const tex = requestTexture(token.imageUrl, redrawTokens);
             if (tex) {
               const sprite = new Sprite(tex);
-              const coverScale = Math.max((radius * 2) / tex.width, (radius * 2) / tex.height);
+              const coverScale = Math.max(
+                (radius * 2) / tex.width,
+                (radius * 2) / tex.height
+              );
               sprite.anchor.set(0.5);
               sprite.scale.set(coverScale);
 
@@ -317,13 +566,11 @@ export function MapCanvas({
             container.addChild(label);
           }
 
-          // Цветная рамка фракции поверх портрета
           const ring = new Graphics()
             .circle(0, 0, radius)
             .stroke({ width: Math.max(3, sc.gridPx * 0.055), color: borderColor });
           container.addChild(ring);
 
-          // Полоса HP (только если сервер прислал числа — т.е. GM или свой PC)
           if (token.hpCurrent !== null && token.hpMax !== null && token.hpMax > 0) {
             const ratio = Math.max(0, Math.min(1, token.hpCurrent / token.hpMax));
             const barW = radius * 1.65;
@@ -368,7 +615,6 @@ export function MapCanvas({
             container.addChild(condBadge, condText);
           }
 
-          // Подпись имени под токеном
           const nameText = new Text({
             text: token.name,
             style: {
@@ -388,7 +634,7 @@ export function MapCanvas({
         }
       }
 
-      // Линейка дистанции (в D&D 5e по диагонали клетка считается как 1 клетка = 5 фт)
+      // Линейка дистанции (в D&D 5e по диагонали 1 клетка = 5 фт)
       const rulerGfx = new Graphics();
       const rulerLabel = new Text({
         text: "",
@@ -417,6 +663,12 @@ export function MapCanvas({
         rulerLayer.visible = true;
         rulerGfx.clear();
         rulerGfx
+          .rect(c1x * sc.gridPx, c1y * sc.gridPx, sc.gridPx, sc.gridPx)
+          .fill({ color: 0xc084fc, alpha: 0.14 })
+          .stroke({ width: 1.5, color: 0xc084fc, alpha: 0.45 })
+          .rect(c2x * sc.gridPx, c2y * sc.gridPx, sc.gridPx, sc.gridPx)
+          .fill({ color: 0xf472b6, alpha: 0.18 })
+          .stroke({ width: 1.5, color: 0xf472b6, alpha: 0.55 })
           .moveTo(x1, y1)
           .lineTo(x2, y2)
           .stroke({ width: 3, color: 0xc084fc, alpha: 0.95 })
@@ -428,6 +680,40 @@ export function MapCanvas({
         rulerLabel.text = `${feet} фт (${cells} кл.)`;
         rulerLabel.x = (x1 + x2) / 2;
         rulerLabel.y = (y1 + y2) / 2 - 8;
+      }
+
+      function clearToolPreview() {
+        fogPreviewGfx.clear();
+        rulerLayer.visible = false;
+        templatePreviewLayer.visible = false;
+        redrawFog();
+      }
+
+      function drawFogBrushHover(wx: number, wy: number) {
+        fogPreviewGfx.clear();
+        const sc = sceneRef.current;
+        if (!sc) return;
+        const size = Math.max(1, fogBrushSizeRef.current);
+        const cx = Math.floor(wx / sc.gridPx);
+        const cy = Math.floor(wy / sc.gridPx);
+        if (cx < 0 || cx >= sc.widthCells || cy < 0 || cy >= sc.heightCells) return;
+
+        const startOff = -Math.floor((size - 1) / 2);
+        const minX = clampCell(cx + startOff, sc.widthCells);
+        const minY = clampCell(cy + startOff, sc.heightCells);
+        const maxX = clampCell(cx + startOff + size - 1, sc.widthCells);
+        const maxY = clampCell(cy + startOff + size - 1, sc.heightCells);
+        const color = toolRef.current === "fog-hide" ? 0xfbbf24 : 0x4ade80;
+
+        fogPreviewGfx
+          .rect(
+            minX * sc.gridPx,
+            minY * sc.gridPx,
+            (maxX - minX + 1) * sc.gridPx,
+            (maxY - minY + 1) * sc.gridPx
+          )
+          .fill({ color, alpha: 0.14 })
+          .stroke({ width: 2, color, alpha: 0.85 });
       }
 
       function spawnPing(ping: MapPingEvent) {
@@ -457,7 +743,6 @@ export function MapCanvas({
         });
       }
 
-      // Анимация расходящихся колец пинга через Pixi ticker
       app.ticker.add((ticker) => {
         const dt = ticker.deltaMS / 1000;
         for (let i = activePings.length - 1; i >= 0; i--) {
@@ -485,13 +770,28 @@ export function MapCanvas({
         }
       });
 
-      // --- Обработка ввода (DOM-события над canvas) ---
+      // --- Обработка ввода ---
 
       type DragMode =
         | { kind: "pan"; startX: number; startY: number; worldX: number; worldY: number }
         | { kind: "token"; token: TokenView; offsetX: number; offsetY: number }
         | { kind: "ruler"; startX: number; startY: number }
-        | { kind: "fog"; mode: "add" | "remove"; touched: Set<string>; preview: Set<string> }
+        | { kind: "template"; x1: number; y1: number; x2: number; y2: number }
+        | {
+            kind: "fog-brush";
+            mode: "add" | "remove";
+            touched: Set<string>;
+            preview: Set<string>;
+          }
+        | {
+            kind: "fog-rect";
+            mode: "add" | "remove";
+            startX: number;
+            startY: number;
+            endX: number;
+            endY: number;
+            baseFog: Set<string>;
+          }
         | null;
 
       let drag: DragMode = null;
@@ -509,7 +809,6 @@ export function MapCanvas({
       function hitToken(wx: number, wy: number): TokenView | null {
         const sc = sceneRef.current;
         if (!sc) return null;
-        // Проверяем с конца массива (верхние токены в приоритете)
         for (let i = tokensRef.current.length - 1; i >= 0; i--) {
           const t = tokensRef.current[i];
           const x0 = t.x * sc.gridPx;
@@ -523,18 +822,89 @@ export function MapCanvas({
       }
 
       function applyFogBrush(wx: number, wy: number) {
-        if (!drag || drag.kind !== "fog") return;
+        if (!drag || drag.kind !== "fog-brush") return;
         const sc = sceneRef.current;
         if (!sc) return;
         const cx = Math.floor(wx / sc.gridPx);
         const cy = Math.floor(wy / sc.gridPx);
-        if (cx < 0 || cx >= sc.widthCells || cy < 0 || cy >= sc.heightCells) return;
-        const key = `${cx},${cy}`;
-        if (drag.touched.has(key)) return;
-        drag.touched.add(key);
-        if (drag.mode === "add") drag.preview.add(key);
-        else drag.preview.delete(key);
-        redrawFog(drag.preview);
+        const size = Math.max(1, fogBrushSizeRef.current);
+        const startOff = -Math.floor((size - 1) / 2);
+
+        let changed = false;
+        for (let dx = 0; dx < size; dx++) {
+          for (let dy = 0; dy < size; dy++) {
+            const nx = cx + startOff + dx;
+            const ny = cy + startOff + dy;
+            if (nx < 0 || nx >= sc.widthCells || ny < 0 || ny >= sc.heightCells) continue;
+            const key = `${nx},${ny}`;
+            if (drag.touched.has(key)) continue;
+            drag.touched.add(key);
+            if (drag.mode === "add") drag.preview.add(key);
+            else drag.preview.delete(key);
+            changed = true;
+          }
+        }
+        if (changed) redrawFog(drag.preview);
+        drawFogBrushHover(wx, wy);
+      }
+
+      function applyFogRect(wx: number, wy: number) {
+        if (!drag || drag.kind !== "fog-rect") return;
+        const sc = sceneRef.current;
+        if (!sc) return;
+
+        drag.endX = clampCell(Math.floor(wx / sc.gridPx), sc.widthCells);
+        drag.endY = clampCell(Math.floor(wy / sc.gridPx), sc.heightCells);
+
+        const minX = Math.min(drag.startX, drag.endX);
+        const maxX = Math.max(drag.startX, drag.endX);
+        const minY = Math.min(drag.startY, drag.endY);
+        const maxY = Math.max(drag.startY, drag.endY);
+
+        const preview = new Set(drag.baseFog);
+        for (let x = minX; x <= maxX; x++) {
+          for (let y = minY; y <= maxY; y++) {
+            const key = `${x},${y}`;
+            if (drag.mode === "add") preview.add(key);
+            else preview.delete(key);
+          }
+        }
+        redrawFog(preview);
+
+        const color = drag.mode === "add" ? 0xfbbf24 : 0x4ade80;
+        fogPreviewGfx.clear();
+        fogPreviewGfx
+          .rect(
+            minX * sc.gridPx,
+            minY * sc.gridPx,
+            (maxX - minX + 1) * sc.gridPx,
+            (maxY - minY + 1) * sc.gridPx
+          )
+          .fill({ color, alpha: 0.16 })
+          .stroke({ width: 2.5, color, alpha: 0.92 });
+      }
+
+      function updateTemplatePreview() {
+        if (!drag || drag.kind !== "template") return;
+        const sc = sceneRef.current;
+        if (!sc) return;
+        const cfg = templateConfigRef.current;
+        templatePreviewLayer.visible = true;
+        drawTemplateOn(
+          previewTplGfx,
+          previewTplLabel,
+          {
+            shape: cfg.shape,
+            x1: drag.x1,
+            y1: drag.y1,
+            x2: drag.x2,
+            y2: drag.y2,
+            sizeFt: cfg.sizeFt,
+            lineWidthFt: cfg.lineWidthFt,
+            color: TEMPLATE_COLORS[cfg.shape],
+          },
+          sc.gridPx
+        );
       }
 
       const onContextMenu = (e: MouseEvent) => e.preventDefault();
@@ -559,9 +929,14 @@ export function MapCanvas({
         if (!sc) return;
         const wp = screenToWorld(e.clientX, e.clientY);
 
-        // Панорамирование по ПКМ или СКМ в любом режиме
         if (e.button === 1 || e.button === 2) {
-          drag = { kind: "pan", startX: e.clientX, startY: e.clientY, worldX: world.x, worldY: world.y };
+          drag = {
+            kind: "pan",
+            startX: e.clientX,
+            startY: e.clientY,
+            worldX: world.x,
+            worldY: world.y,
+          };
           return;
         }
         if (e.button !== 0) return;
@@ -579,17 +954,62 @@ export function MapCanvas({
           return;
         }
 
-        if ((currentTool === "fog-hide" || currentTool === "fog-reveal") && isGmRef.current) {
-          const mode = currentTool === "fog-hide" ? "add" : "remove";
-          drag = { kind: "fog", mode, touched: new Set(), preview: new Set(sc.fogCells) };
-          applyFogBrush(wp.x, wp.y);
+        if (currentTool === "template") {
+          const cx = wp.x / sc.gridPx;
+          const cy = wp.y / sc.gridPx;
+          drag = { kind: "template", x1: cx, y1: cy, x2: cx, y2: cy };
+          updateTemplatePreview();
           return;
         }
 
-        // Режим "select": либо двигаем токен, либо панорамируем карту
+        if (
+          (currentTool === "fog-hide" || currentTool === "fog-reveal") &&
+          isGmRef.current
+        ) {
+          const mode = currentTool === "fog-hide" ? "add" : "remove";
+          if (fogShapeRef.current === "rect") {
+            const sx = clampCell(Math.floor(wp.x / sc.gridPx), sc.widthCells);
+            const sy = clampCell(Math.floor(wp.y / sc.gridPx), sc.heightCells);
+            drag = {
+              kind: "fog-rect",
+              mode,
+              startX: sx,
+              startY: sy,
+              endX: sx,
+              endY: sy,
+              baseFog: new Set(sc.fogCells),
+            };
+            applyFogRect(wp.x, wp.y);
+          } else {
+            drag = {
+              kind: "fog-brush",
+              mode,
+              touched: new Set(),
+              preview: new Set(sc.fogCells),
+            };
+            applyFogBrush(wp.x, wp.y);
+          }
+          return;
+        }
+
+        // Режим "select"
         const hit = hitToken(wp.x, wp.y);
         if (hit) {
+          if ((e.shiftKey || e.altKey) && hit.combatantId) {
+            const nextTarget =
+              targetCombatantIdRef.current === hit.combatantId
+                ? null
+                : hit.combatantId;
+            callbacksRef.current.onSelectTarget(nextTarget);
+            return;
+          }
+
           callbacksRef.current.onSelectToken(hit.id);
+          // Для игрока обычный клик по чужому токену сразу берёт его в цель
+          if (!isGmRef.current && !hit.canMove && hit.combatantId) {
+            callbacksRef.current.onSelectTarget(hit.combatantId);
+          }
+
           if (hit.canMove) {
             const node = tokenNodes.get(hit.id);
             drag = {
@@ -603,7 +1023,35 @@ export function MapCanvas({
         }
 
         callbacksRef.current.onSelectToken(null);
-        drag = { kind: "pan", startX: e.clientX, startY: e.clientY, worldX: world.x, worldY: world.y };
+        drag = {
+          kind: "pan",
+          startX: e.clientX,
+          startY: e.clientY,
+          worldX: world.x,
+          worldY: world.y,
+        };
+      };
+
+      const onCanvasPointerMove = (e: PointerEvent) => {
+        if (drag) return;
+        const sc = sceneRef.current;
+        const currentTool = toolRef.current;
+        if (
+          !sc ||
+          !isGmRef.current ||
+          (currentTool !== "fog-hide" && currentTool !== "fog-reveal") ||
+          fogShapeRef.current !== "brush"
+        ) {
+          fogPreviewGfx.clear();
+          return;
+        }
+        const wp = screenToWorld(e.clientX, e.clientY);
+        drawFogBrushHover(wp.x, wp.y);
+      };
+
+      const onCanvasPointerLeave = () => {
+        if (drag?.kind === "fog-rect") return;
+        fogPreviewGfx.clear();
       };
 
       const onPointerMove = (e: PointerEvent) => {
@@ -633,8 +1081,30 @@ export function MapCanvas({
           return;
         }
 
-        if (drag.kind === "fog") {
+        if (drag.kind === "template") {
+          const cx = wp.x / sc.gridPx;
+          const cy = wp.y / sc.gridPx;
+          if (templateConfigRef.current.shape === "circle") {
+            // Для круга/сферы перетаскивание двигает центр на нужную точку
+            drag.x1 = cx;
+            drag.y1 = cy;
+            drag.x2 = cx;
+            drag.y2 = cy;
+          } else {
+            drag.x2 = cx;
+            drag.y2 = cy;
+          }
+          updateTemplatePreview();
+          return;
+        }
+
+        if (drag.kind === "fog-brush") {
           applyFogBrush(wp.x, wp.y);
+          return;
+        }
+
+        if (drag.kind === "fog-rect") {
+          applyFogRect(wp.x, wp.y);
         }
       };
 
@@ -650,8 +1120,48 @@ export function MapCanvas({
           return;
         }
 
-        if (current.kind === "fog" && current.touched.size > 0) {
+        if (current.kind === "template") {
+          templatePreviewLayer.visible = false;
+          const cfg = templateConfigRef.current;
+          const dist = Math.hypot(current.x2 - current.x1, current.y2 - current.y1);
+          const x2 =
+            cfg.shape !== "circle" && dist < 0.05 ? current.x1 + 1 : current.x2;
+          const y2 =
+            cfg.shape !== "circle" && dist < 0.05 ? current.y1 : current.y2;
+          callbacksRef.current.onAddTemplate({
+            id: makeId(),
+            shape: cfg.shape,
+            x1: current.x1,
+            y1: current.y1,
+            x2,
+            y2,
+            sizeFt: cfg.sizeFt,
+            lineWidthFt: cfg.lineWidthFt,
+            color: TEMPLATE_COLORS[cfg.shape],
+          });
+          return;
+        }
+
+        if (current.kind === "fog-brush" && current.touched.size > 0) {
           callbacksRef.current.onFogBatch(sc.id, current.mode, [...current.touched]);
+          return;
+        }
+
+        if (current.kind === "fog-rect") {
+          fogPreviewGfx.clear();
+          const minX = Math.min(current.startX, current.endX);
+          const maxX = Math.max(current.startX, current.endX);
+          const minY = Math.min(current.startY, current.endY);
+          const maxY = Math.max(current.startY, current.endY);
+          const cells: string[] = [];
+          for (let x = minX; x <= maxX; x++) {
+            for (let y = minY; y <= maxY; y++) {
+              cells.push(`${x},${y}`);
+            }
+          }
+          if (cells.length > 0) {
+            callbacksRef.current.onFogBatch(sc.id, current.mode, cells);
+          }
           return;
         }
 
@@ -659,7 +1169,6 @@ export function MapCanvas({
           const node = tokenNodes.get(current.token.id);
           if (!node) return;
           const sizePx = current.token.sizeCells * sc.gridPx;
-          // Привязываем центр перетащенного токена к ближайшей клетке сетки
           const targetX = Math.round((node.x - sizePx / 2) / sc.gridPx);
           const targetY = Math.round((node.y - sizePx / 2) / sc.gridPx);
           const clampedX = Math.max(
@@ -683,6 +1192,8 @@ export function MapCanvas({
       app.canvas.addEventListener("contextmenu", onContextMenu);
       app.canvas.addEventListener("wheel", onWheel, { passive: false });
       app.canvas.addEventListener("pointerdown", onPointerDown);
+      app.canvas.addEventListener("pointermove", onCanvasPointerMove);
+      app.canvas.addEventListener("pointerleave", onCanvasPointerLeave);
       window.addEventListener("pointermove", onPointerMove);
       window.addEventListener("pointerup", onPointerUp);
 
@@ -690,13 +1201,24 @@ export function MapCanvas({
         app.canvas.removeEventListener("contextmenu", onContextMenu);
         app.canvas.removeEventListener("wheel", onWheel);
         app.canvas.removeEventListener("pointerdown", onPointerDown);
+        app.canvas.removeEventListener("pointermove", onCanvasPointerMove);
+        app.canvas.removeEventListener("pointerleave", onCanvasPointerLeave);
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", onPointerUp);
       };
 
-      apiRef.current = { redrawScene, redrawTokens, redrawFog, centerView, spawnPing };
+      apiRef.current = {
+        redrawScene,
+        redrawTokens,
+        redrawFog,
+        redrawTemplates,
+        clearToolPreview,
+        centerView,
+        spawnPing,
+      };
 
       redrawScene();
+      redrawTemplates();
       redrawFog();
       redrawTokens();
       if (sceneRef.current) {
@@ -716,7 +1238,6 @@ export function MapCanvas({
     };
   }, []);
 
-  // Перерисовка сцены и тумана при изменениях с сервера
   useEffect(() => {
     const api = apiRef.current;
     if (!api) return;
@@ -728,10 +1249,17 @@ export function MapCanvas({
     }
   }, [scene, isGm]);
 
-  // Перерисовка токенов при перемещении, выделении или смене HP
   useEffect(() => {
     apiRef.current?.redrawTokens();
-  }, [tokens, selectedTokenId, activeCombatantId, scene?.gridPx]);
+  }, [tokens, selectedTokenId, targetCombatantId, activeCombatantId, scene?.gridPx]);
+
+  useEffect(() => {
+    apiRef.current?.redrawTemplates();
+  }, [placedTemplates, scene?.gridPx]);
+
+  useEffect(() => {
+    apiRef.current?.clearToolPreview();
+  }, [tool, fogShape, fogBrushSize, scene?.id]);
 
   useEffect(() => {
     if (resetSignal > 0) apiRef.current?.centerView();
@@ -742,10 +1270,7 @@ export function MapCanvas({
   }, [incomingPing]);
 
   return (
-    <div
-      ref={hostRef}
-      className={`map-stage map-tool--${tool}`}
-    >
+    <div ref={hostRef} className={`map-stage map-tool--${tool}`}>
       {!scene && (
         <div className="map-empty">
           {isGm

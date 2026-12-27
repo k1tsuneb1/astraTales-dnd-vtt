@@ -23,6 +23,8 @@ type Props = {
   tokens: TokenView[];
   selectedTokenId: string | null;
   onSelectToken: (tokenId: string | null) => void;
+  targetCombatantId: string | null;
+  onSelectTarget: (combatantId: string | null) => void;
 };
 
 const KIND_LABELS: Record<ActorKind, string> = {
@@ -50,12 +52,14 @@ const CONDITION_PRESETS = [
 function CombatantCard({
   item,
   isActive,
+  isTarget,
   isGm,
   disabled,
   linkedToken,
   isTokenSelected,
   allTokens,
   onSelectToken,
+  onSelectTarget,
   onLinkToken,
   onHp,
   onToggleCondition,
@@ -64,12 +68,14 @@ function CombatantCard({
 }: {
   item: CombatantView;
   isActive: boolean;
+  isTarget: boolean;
   isGm: boolean;
   disabled: boolean;
   linkedToken: TokenView | null;
   isTokenSelected: boolean;
   allTokens: TokenView[];
   onSelectToken: (tokenId: string) => void;
+  onSelectTarget: () => void;
   onLinkToken: (tokenId: string | null) => void;
   onHp: (action: HpAction) => void;
   onToggleCondition: (condition: string) => void;
@@ -79,7 +85,6 @@ function CombatantCard({
   const [amount, setAmount] = useState("5");
   const parsedAmount = Math.max(0, Math.floor(Number(amount) || 0));
 
-  // У монстров для игрока hpCurrent и hpMax приходят null с сервера
   const hasNumbers = item.hpCurrent !== null && item.hpMax !== null;
   const hpPercent =
     item.hpCurrent !== null && item.hpMax !== null && item.hpMax > 0
@@ -91,6 +96,7 @@ function CombatantCard({
       className={[
         "combatant",
         isActive ? "combatant--active" : "",
+        isTarget ? "combatant--target" : "",
         item.isHidden ? "combatant--hidden" : "",
         isTokenSelected ? "combatant--token-selected" : "",
       ]
@@ -106,6 +112,18 @@ function CombatantCard({
         {item.ac !== null && <span className="muted">AC {item.ac}</span>}
         {item.isHidden && <span className="badge badge--secret">СКРЫТ</span>}
         <span className="spacer" />
+        <button
+          type="button"
+          className={`chip ${isTarget ? "chip--danger" : ""}`}
+          onClick={onSelectTarget}
+          title={
+            isTarget
+              ? "Снять выделение цели"
+              : "Выбрать целью для бросков атаки и урона"
+          }
+        >
+          {isTarget ? "Цель ✓" : "Цель"}
+        </button>
         {isGm && (
           <>
             <button
@@ -130,7 +148,7 @@ function CombatantCard({
         )}
       </div>
 
-      {/* Полоса здоровья: числа для GM и PC, текстовый статус для игроков на монстрах */}
+      {/* Полоса здоровья */}
       <div className="hp-row">
         <div className="hp-bar">
           {hpPercent !== null ? (
@@ -158,7 +176,7 @@ function CombatantCard({
         </span>
       </div>
 
-      {/* Теги активных состояний (для GM клик снимает тег) */}
+      {/* Состояния */}
       {(item.conditions.length > 0 || isGm) && (
         <div className="row">
           {item.conditions.map((cond) => (
@@ -195,7 +213,7 @@ function CombatantCard({
         </div>
       )}
 
-      {/* Быстрые кнопки урона / лечения / временных хитов — только мастеру */}
+      {/* Быстрые кнопки урона / лечения / временных хитов */}
       {isGm && (
         <div className="row">
           <input
@@ -291,6 +309,8 @@ export function CombatTracker({
   tokens,
   selectedTokenId,
   onSelectToken,
+  targetCombatantId,
+  onSelectTarget,
 }: Props) {
   const isGm = role === "gm";
   const [error, setError] = useState<string | null>(null);
@@ -339,6 +359,7 @@ export function CombatTracker({
   }
 
   const combatants = state?.combatants ?? [];
+  const undoCount = state?.undoCount ?? 0;
 
   return (
     <aside className="card tracker">
@@ -348,6 +369,30 @@ export function CombatTracker({
         <span className={`badge ${state?.isActive ? "badge--online" : ""}`}>
           {state?.isActive ? "Идёт" : "Пауза"}
         </span>
+        {isGm && (
+          <>
+            <span className="spacer" />
+            <button
+              type="button"
+              className="chip"
+              disabled={disabled || !state?.canUndo}
+              title={
+                state?.undoLabel
+                  ? `Отменить: ${state.undoLabel}`
+                  : "Нет действий для отмены"
+              }
+              onClick={() =>
+                void socket
+                  ?.timeout(4000)
+                  .emitWithAck("combat:undo")
+                  .then(handleAck)
+                  .catch(handleRequestError)
+              }
+            >
+              ↩ Отменить{undoCount > 0 ? ` (${undoCount})` : ""}
+            </button>
+          </>
+        )}
       </div>
 
       {isGm && (
@@ -427,11 +472,13 @@ export function CombatTracker({
         {combatants.map((item) => {
           const linkedToken =
             tokens.find((t) => t.combatantId === item.id) ?? null;
+          const isTarget = targetCombatantId === item.id;
           return (
             <CombatantCard
               key={item.id}
               item={item}
               isActive={state?.activeCombatantId === item.id}
+              isTarget={isTarget}
               isGm={isGm}
               disabled={disabled}
               linkedToken={linkedToken}
@@ -440,6 +487,7 @@ export function CombatTracker({
               }
               allTokens={tokens}
               onSelectToken={(tokenId) => onSelectToken(tokenId)}
+              onSelectTarget={() => onSelectTarget(isTarget ? null : item.id)}
               onLinkToken={(tokenId) => {
                 if (tokenId === null) {
                   if (!linkedToken) return;

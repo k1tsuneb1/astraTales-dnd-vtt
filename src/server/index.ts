@@ -3,28 +3,39 @@ import { Server } from "socket.io";
 // Импортируем проверенный конфиг — подгружает .env и валидирует переменные
 import { env } from "../config/env";
 import { pool } from "../db/pool";
+import { evaluateAttackRoll } from "../engine/attack";
 import { roll } from "../engine/dice";
+import type { ActorKind, UserRole } from "../types/dnd";
 import type {
+  AttackCheckMeta,
   ClientToServerEvents,
   CombatLogEntry,
+  DamageRollMeta,
   ServerToClientEvents,
   SessionUser,
   SocketData,
 } from "../types/events";
 import {
+  broadcastActorsState,
+  registerActorHandlers,
+  sendActorsStateToSocket,
+  setOnActorChanged,
+} from "./actors";
+import {
+  broadcastCombatState,
   campaignRoom,
   gmRoom,
   registerCombatHandlers,
   sendCombatStateToSocket,
+  setOnActorsSyncNeeded,
   setOnCombatChanged,
 } from "./combat";
-import { parseInput, RollCreateSchema, SocketAuthSchema } from "./schemas";
-import { registerActorHandlers, sendActorsStateToSocket } from "./actors";
 import {
   broadcastMapState,
   registerMapHandlers,
   sendMapStateToSocket,
 } from "./map";
+import { parseInput, RollCreateSchema, SocketAuthSchema } from "./schemas";
 import { registerUploadRoutes } from "./upload";
 
 type LogRow = {
@@ -49,6 +60,25 @@ function toLogEntry(row: LogRow): CombatLogEntry {
   };
 }
 
+// Скрываем AC монстров и NPC от игроков в журнале (результат hit/miss/crit/fumble оставляем)
+function sanitizeLogEntryForRole(
+  entry: CombatLogEntry,
+  role: UserRole
+): CombatLogEntry {
+  if (role === "gm") return entry;
+  const check = entry.payload.attackCheck;
+  if (!check || check.targetKind === "pc" || check.targetAc === null) {
+    return entry;
+  }
+  return {
+    ...entry,
+    payload: {
+      ...entry.payload,
+      attackCheck: { ...check, targetAc: null },
+    },
+  };
+}
+
 const app = Fastify({ logger: true });
 
 registerUploadRoutes(app);
@@ -59,12 +89,20 @@ const io = new Server<
   Record<string, never>,
   SocketData
 >(app.server, {
-  // Вместо "*" разрешаем только адреса из CORS_ORIGIN в .env
   cors: { origin: env.corsOrigins },
 });
 
-// Любое изменение HP, состояний, скрытности или очистка боя автоматически обновляют токены на карте
+// Живая синхронизация между трекером боя, листами персонажей и картой
 setOnCombatChanged(async (campaignId) => {
+  await broadcastMapState(io, campaignId);
+});
+
+setOnActorsSyncNeeded(async (campaignId) => {
+  await broadcastActorsState(io, campaignId);
+});
+
+setOnActorChanged(async (campaignId) => {
+  await broadcastCombatState(io, campaignId);
   await broadcastMapState(io, campaignId);
 });
 
@@ -158,14 +196,71 @@ io.on("connection", (socket) => {
     const ack = typeof callback === "function" ? callback : () => {};
 
     try {
-      // Валидация и trim выполняются по RollCreateSchema
       const data = parseInput(RollCreateSchema, input);
       const label = data.label || "Бросок";
-      // Скрытый бросок разрешён только мастеру, даже если клиент прислал isSecret: true
+      // Скрытый бросок разрешён только мастеру
       const isSecret = user.role === "gm" && data.isSecret === true;
 
       const result = roll(data.expression);
-      const payload = { label, result };
+
+      let targetRow: {
+        id: string;
+        name: string;
+        kind: ActorKind;
+        ac: number | null;
+        is_hidden: boolean;
+      } | null = null;
+
+      if (data.targetCombatantId) {
+        const tRes = await pool.query<{
+          id: string;
+          name: string;
+          kind: ActorKind;
+          ac: number | null;
+          is_hidden: boolean;
+        }>(
+          `SELECT cbt.id, cbt.name, cbt.kind, cbt.ac, cbt.is_hidden
+           FROM combatants cbt
+           JOIN combats c ON c.id = cbt.combat_id
+           WHERE cbt.id = $1 AND c.campaign_id = $2`,
+          [data.targetCombatantId, user.campaignId]
+        );
+        const found = tRes.rows[0] ?? null;
+        // Игрок не может пробить скрытого участника через подставной UUID
+        if (found && (user.role === "gm" || !found.is_hidden)) {
+          targetRow = found;
+        }
+      }
+
+      let attackCheck: AttackCheckMeta | undefined;
+      if (data.rollKind === "attack" && targetRow) {
+        const check = evaluateAttackRoll(result, targetRow.ac);
+        attackCheck = {
+          targetCombatantId: targetRow.id,
+          targetName: targetRow.name,
+          targetKind: targetRow.kind,
+          targetAc: targetRow.ac,
+          naturalRoll: check.naturalRoll,
+          outcome: check.outcome,
+        };
+      }
+
+      let damageMeta: DamageRollMeta | undefined;
+      if (data.rollKind === "damage") {
+        damageMeta = {
+          targetCombatantId: targetRow?.id ?? null,
+          targetName: targetRow?.name ?? null,
+          ...(data.damageType ? { damageType: data.damageType } : {}),
+        };
+      }
+
+      const payload: CombatLogEntry["payload"] = {
+        label,
+        result,
+        ...(data.rollKind ? { rollKind: data.rollKind } : {}),
+        ...(attackCheck ? { attackCheck } : {}),
+        ...(damageMeta ? { damageMeta } : {}),
+      };
 
       const insertRes = await pool.query<{ id: string; created_at: Date }>(
         `INSERT INTO combat_log (campaign_id, user_id, event_type, is_secret, payload)
@@ -185,12 +280,21 @@ io.on("connection", (socket) => {
         createdAt: saved.created_at.toISOString(),
       };
 
-      const target = isSecret
-        ? gmRoom(user.campaignId)
-        : campaignRoom(user.campaignId);
-      io.to(target).emit("log:new", entry);
+      if (isSecret) {
+        io.to(gmRoom(user.campaignId)).emit("log:new", entry);
+      } else {
+        const playerEntry = sanitizeLogEntryForRole(entry, "player");
+        if (playerEntry === entry) {
+          io.to(campaignRoom(user.campaignId)).emit("log:new", entry);
+        } else {
+          io.to(gmRoom(user.campaignId)).emit("log:new", entry);
+          io.to(campaignRoom(user.campaignId))
+            .except(gmRoom(user.campaignId))
+            .emit("log:new", playerEntry);
+        }
+      }
 
-      ack({ ok: true, entry });
+      ack({ ok: true, entry: sanitizeLogEntryForRole(entry, user.role) });
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Не удалось выполнить бросок";
@@ -216,7 +320,12 @@ io.on("connection", (socket) => {
         [user.campaignId, user.role === "gm"]
       );
 
-      socket.emit("log:history", historyRes.rows.reverse().map(toLogEntry));
+      socket.emit(
+        "log:history",
+        historyRes.rows
+          .reverse()
+          .map((row) => sanitizeLogEntryForRole(toLogEntry(row), user.role))
+      );
       await sendCombatStateToSocket(socket, user);
       await sendActorsStateToSocket(socket, user);
       await sendMapStateToSocket(socket, user);
@@ -240,7 +349,6 @@ process.on("SIGTERM", () => {
   void shutdown();
 });
 
-// Порт теперь тоже берётся из проверенного env.ts
 app.listen({ port: env.PORT, host: "0.0.0.0" }).catch((err) => {
   app.log.error(err);
   process.exit(1);

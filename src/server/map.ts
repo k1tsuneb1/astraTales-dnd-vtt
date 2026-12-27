@@ -9,7 +9,13 @@ import type {
   SocketData,
 } from "../types/events";
 import type { MapStateView, SceneView, TokenView } from "../types/map";
-import { campaignRoom } from "./combat";
+import {
+  broadcastCombatState,
+  campaignRoom,
+  lockCombat,
+  notifyActorsSync,
+  pushCombatUndo,
+} from "./combat";
 import {
   MapPingSchema,
   parseInput,
@@ -25,7 +31,6 @@ import {
 } from "./schemas";
 import { roll } from "../engine/dice";
 import { getAbilityMod } from "../types/dnd";
-import { broadcastCombatState, ensureCombat } from "./combat";
 
 
 type TypedServer = Server<
@@ -600,13 +605,23 @@ export function registerMapHandlers(
     void (async () => {
       if (user.role !== "gm") throw new Error("Редактировать токены может только мастер");
       const data = parseInput(TokenUpdateSchema, input);
-
       let syncedCombat = false;
+      let syncedActors = false;
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
+        let syncedActors = false;
+        const touchesCombat =
+          data.isHidden !== undefined ||
+          data.hpCurrent !== undefined ||
+          data.hpMax !== undefined;
+        if (touchesCombat) {
+          await lockCombat(user.campaignId, client);
+        }
         const existingRes = await client.query<{
           id: string;
+          actor_id: string | null;
+          actor_kind: ActorKind | null;
           combatant_id: string | null;
           x: number;
           y: number;
@@ -620,11 +635,13 @@ export function registerMapHandlers(
           hp_current: number | null;
           hp_max: number | null;
         }>(
-          `SELECT t.id, t.combatant_id, t.x, t.y, t.size_cells, t.name, t.color,
+          `SELECT t.id, t.actor_id, a.kind AS actor_kind, t.combatant_id,
+                  t.x, t.y, t.size_cells, t.name, t.color,
                   t.is_hidden, t.image_url, t.hp_current, t.hp_max,
                   s.width_cells, s.height_cells
            FROM tokens t
            JOIN scenes s ON s.id = t.scene_id
+           LEFT JOIN actors a ON a.id = t.actor_id
            WHERE t.id = $1 AND s.campaign_id = $2
            FOR UPDATE OF t`,
           [data.tokenId, user.campaignId]
@@ -639,7 +656,20 @@ export function registerMapHandlers(
         const nextHpCurrent =
           data.hpCurrent !== undefined ? data.hpCurrent : cur.hp_current;
         const nextHpMax = data.hpMax !== undefined ? data.hpMax : cur.hp_max;
+        const willUpdateCombat =
+          Boolean(cur.combatant_id) &&
+          (data.isHidden !== undefined ||
+            ((data.hpCurrent !== undefined || data.hpMax !== undefined) &&
+              nextHpCurrent !== null &&
+              nextHpMax !== null));
 
+        if (willUpdateCombat) {
+          await pushCombatUndo(
+            user.campaignId,
+            `Правка токена «${cur.name}»`,
+            client
+          );
+        }
         await client.query(
           `UPDATE tokens
            SET name = $2, size_cells = $3, x = $4, y = $5, color = $6,
@@ -688,6 +718,32 @@ export function registerMapHandlers(
             syncedCombat = true;
           }
         }
+        if (
+          cur.actor_id &&
+          cur.actor_kind === "pc" &&
+          (data.hpCurrent !== undefined || data.hpMax !== undefined) &&
+          nextHpCurrent !== null &&
+          nextHpMax !== null
+        ) {
+          const safeMax = Math.max(1, nextHpMax);
+          const safeCur = Math.max(0, Math.min(safeMax, nextHpCurrent));
+          const upd = await client.query(
+            `UPDATE actors
+            SET data = jsonb_set(
+                  data,
+                  '{hp}',
+                  COALESCE(data->'hp', '{}'::jsonb) || jsonb_build_object(
+                    'current', $2::int,
+                    'max', $3::int
+                  ),
+                  true
+                ),
+                updated_at = now()
+            WHERE id = $1 AND campaign_id = $4 AND kind = 'pc'`,
+            [cur.actor_id, safeCur, safeMax, user.campaignId]
+          );
+          if ((upd.rowCount ?? 0) > 0) syncedActors = true;
+        }
 
         await client.query("COMMIT");
       } catch (err) {
@@ -699,6 +755,7 @@ export function registerMapHandlers(
 
       await broadcastMapState(io, user.campaignId);
       if (syncedCombat) await broadcastCombatState(io, user.campaignId);
+      if (syncedActors) await notifyActorsSync(user.campaignId);
       ack({ ok: true });
     })().catch((err) => {
       ack({
@@ -855,6 +912,7 @@ export function registerMapHandlers(
       let combatantId = "";
       try {
         await client.query("BEGIN");
+        const combat = await lockCombat(user.campaignId, client);
         const tokenRes = await client.query<{
           id: string;
           name: string;
@@ -865,19 +923,20 @@ export function registerMapHandlers(
           is_hidden: boolean;
           conditions: string[];
           actor_kind: ActorKind | null;
+          actor_id: string | null; // ← добавлено
           actor_data: Partial<ActorData> | null;
-        }>(
-          `SELECT t.id, t.name, t.combatant_id, t.hp_current, t.hp_max, t.hp_temp,
-                  t.is_hidden, t.conditions,
-                  a.kind AS actor_kind, a.data AS actor_data
-           FROM tokens t
-           JOIN scenes s ON s.id = t.scene_id
-           LEFT JOIN actors a ON a.id = t.actor_id
-           WHERE t.id = $1 AND s.campaign_id = $2
-           FOR UPDATE OF t`,
-          [data.tokenId, user.campaignId]
-        );
-        const token = tokenRes.rows[0];
+      }>(
+        `SELECT t.id, t.name, t.actor_id, t.combatant_id, t.hp_current, t.hp_max, t.hp_temp,
+                t.is_hidden, t.conditions,
+                a.kind AS actor_kind, a.data AS actor_data
+         FROM tokens t
+         JOIN scenes s ON s.id = t.scene_id
+         LEFT JOIN actors a ON a.id = t.actor_id
+         WHERE t.id = $1 AND s.campaign_id = $2
+         FOR UPDATE OF t`,
+        [data.tokenId, user.campaignId]
+      );
+      const token = tokenRes.rows[0];
         if (!token) throw new Error("Токен не найден");
         if (token.combatant_id) {
           throw new Error("Токен уже привязан к участнику боя");
@@ -903,7 +962,6 @@ export function registerMapHandlers(
             ? roll(initiativeExpr).total
             : data.initiative ?? 10;
 
-        const combat = await ensureCombat(user.campaignId, client);
         const conditions = Array.isArray(token.conditions) ? token.conditions : [];
 
         const inserted = await client.query<{ id: string }>(

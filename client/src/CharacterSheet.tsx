@@ -32,6 +32,9 @@ import {
   parseLongStoryShortJson,
 } from "../../src/engine/importLss";
 import { mirrorRemoteImage, uploadImageFile } from "./upload";
+import { doubleDamageDice } from "../../src/engine/attack";
+import type { CombatantView } from "../../src/types/combat";
+import type { RollCreateMeta } from "../../src/types/events";
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -40,7 +43,13 @@ type Props = {
   connected: boolean;
   currentUser: SessionUser;
   actors: ActorView[];
-  onRoll: (expression: string, label: string, isSecret?: boolean) => Promise<RollAck | null>;
+  targetCombatant: CombatantView | null;
+  onRoll: (
+    expression: string,
+    label: string,
+    isSecret?: boolean,
+    meta?: RollCreateMeta
+  ) => Promise<RollAck | null>;
 };
 
 type DraftMeta = {
@@ -73,12 +82,14 @@ function actorToDraft(actor: ActorView): DraftMeta {
 }
 
 export function CharacterSheet({
-  socket,
+socket,
   connected,
   currentUser,
   actors,
+  targetCombatant,
   onRoll,
 }: Props) {
+  const [attackMode, setAttackMode] = useState<"normal" | "adv" | "dis">("normal");
   const isGm = currentUser.role === "gm";
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<DraftMeta | null>(null);
@@ -341,15 +352,36 @@ export function CharacterSheet({
     }
   }
 
-  async function quickRoll(expression: string, label: string) {
+  async function quickRoll(
+    expression: string,
+    label: string,
+    meta?: RollCreateMeta
+  ) {
     if (!draft) return;
     const isSecret = isGm && draft.isHidden;
-    const ack = await onRoll(expression, `${draft.name} — ${label}`, isSecret);
+    const ack = await onRoll(
+      expression,
+      `${draft.name} — ${label}`,
+      isSecret,
+      meta
+    );
     if (!ack) return;
     if (ack.ok) {
+      const check = ack.entry.payload.attackCheck;
+      const outcomeText = check
+        ? check.outcome === "crit"
+          ? " · КРИТ!"
+          : check.outcome === "hit"
+            ? " · Попадание"
+            : check.outcome === "miss"
+              ? " · Промах"
+              : check.outcome === "fumble"
+                ? " · Фамбл (1)"
+                : ""
+        : "";
       setStatus({
         kind: "ok",
-        text: `${label}: ${ack.entry.payload.result.total} (${expression})`,
+        text: `${label}: ${ack.entry.payload.result.total} (${expression})${outcomeText}`,
       });
     } else {
       setStatus({ kind: "err", text: ack.error });
@@ -955,6 +987,30 @@ export function CharacterSheet({
                 })}
               </div>
             </div>
+            
+            <select
+              className="select-input"
+              value={attackMode}
+              onChange={(e) =>
+                setAttackMode(e.target.value as "normal" | "adv" | "dis")
+              }
+              title="Режим броска попадания"
+            >
+              <option value="normal">Обычн. (1d20)</option>
+              <option value="adv">Преим. (2d20kh1)</option>
+              <option value="dis">Помеха (2d20kl1)</option>
+            </select>
+
+            <div className="muted" style={{ fontSize: "12px" }}>
+              {targetCombatant ? (
+                <>
+                  Цель: <strong>{targetCombatant.name}</strong>
+                  {targetCombatant.ac !== null ? ` (AC ${targetCombatant.ac})` : ""}
+                </>
+              ) : (
+                "Цель не выбрана — кликни токен на карте или нажми «Цель» в трекере боя."
+              )}
+            </div>
 
             {/* Атаки с клик-броском попадания и урона */}
             <div className="sheet-subbox form">
@@ -968,9 +1024,18 @@ export function CharacterSheet({
                 )}
               </div>
               {(draft.data.attacks ?? []).map((atk) => {
-                const mod = getAbilityMod(draft.data.abilities[atk.ability]);
-                const hitBonus = mod + (atk.proficient ? prof : 0) + atk.bonusFlat;
-                const dmgExpr = `${atk.damageDice}${mod !== 0 ? formatMod(mod) : ""}`;
+                 const mod = getAbilityMod(draft.data.abilities[atk.ability]);
+                 const hitBonus = mod + (atk.proficient ? prof : 0) + atk.bonusFlat;
+                 const d20Base =
+                   attackMode === "adv"
+                     ? "2d20kh1"
+                     : attackMode === "dis"
+                       ? "2d20kl1"
+                       : "1d20";
+                 const attackExpr =
+                   hitBonus === 0 ? d20Base : `${d20Base}${formatMod(hitBonus)}`;
+                 const dmgExpr = `${atk.damageDice}${mod !== 0 ? formatMod(mod) : ""}`;
+                 const critExpr = `${doubleDamageDice(atk.damageDice)}${mod !== 0 ? formatMod(mod): ""}`;
                 return (
                   <div key={atk.id} className="row attack-row">
                     <input
@@ -1066,19 +1131,53 @@ export function CharacterSheet({
                       style={{ width: "68px" }}
                     />
                     <button
-                      type="button"
-                      className="chip chip--primary"
-                      onClick={() => void quickRoll(`1d20${formatMod(hitBonus)}`, `${atk.name} (попадание)`)}
-                    >
-                      Атака {formatMod(hitBonus)}
+                        type="button"
+                        className="chip chip--primary"
+                        onClick={() =>
+                          void quickRoll(attackExpr, `${atk.name} (попадание)`, {
+                            rollKind: "attack",
+                            targetCombatantId: targetCombatant?.id ?? null,
+                          })
+                        }
+                      >
+                        Атака {formatMod(hitBonus)}
+                      </button>
+                      <button
+                        type="button"
+                        className="chip chip--danger"
+                        onClick={() =>
+                          void quickRoll(
+                            dmgExpr,
+                            `${atk.name} (урон${atk.damageType ? `: ${atk.damageType}` : ""})`,
+                            {
+                              rollKind: "damage",
+                              targetCombatantId: targetCombatant?.id ?? null,
+                              damageType: atk.damageType || undefined,
+                            }
+                          )
+                        }
+                      >
+                        Урон {dmgExpr}
+                      </button>
+                      <button
+                        type="button"
+                        className="chip chip--danger"
+                        title={`Критический урон: ${critExpr}`}
+                        onClick={() =>
+                          void quickRoll(
+                            critExpr,
+                            `${atk.name} (крит-урон${atk.damageType ? `: ${atk.damageType}` : ""})`,
+                            {
+                              rollKind: "damage",
+                              targetCombatantId: targetCombatant?.id ?? null,
+                              damageType: atk.damageType || undefined,
+                            }
+                          )
+                        }
+                      >
+                        Крит
                     </button>
-                    <button
-                      type="button"
-                      className="chip chip--danger"
-                      onClick={() => void quickRoll(dmgExpr, `${atk.name} (урон${atk.damageType ? `: ${atk.damageType}` : ""})`)}
-                    >
-                      Урон {dmgExpr}
-                    </button>
+
                     {canEdit && (
                       <button
                         type="button"

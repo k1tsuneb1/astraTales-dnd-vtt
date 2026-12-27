@@ -7,6 +7,7 @@ export type HealthStatus = "healthy" | "injured" | "bloodied" | "down";
 // Для GM все числа заполнены; для игрока у NPC/монстров hp* и ac равны null.
 export type CombatantView = {
   id: string;
+  actorId: string | null;
   name: string;
   kind: ActorKind;
   initiative: number;
@@ -25,6 +26,9 @@ export type CombatStateView = {
   isActive: boolean;
   activeCombatantId: string | null;
   combatants: CombatantView[];
+  canUndo: boolean;
+  undoCount: number;
+  undoLabel: string | null;
 };
 
 // Варианты изменения HP (discriminated union по полю kind)

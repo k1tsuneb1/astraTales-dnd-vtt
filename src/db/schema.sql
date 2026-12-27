@@ -104,3 +104,20 @@ ALTER TABLE tokens
   ADD COLUMN IF NOT EXISTS combatant_id UUID REFERENCES combatants(id) ON DELETE SET NULL;
 
 CREATE INDEX IF NOT EXISTS idx_tokens_combatant ON tokens (combatant_id);
+
+-- Связь участника боя с листом персонажа/шаблоном (для живой синхронизации)
+ALTER TABLE combatants
+  ADD COLUMN IF NOT EXISTS actor_id UUID REFERENCES actors(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_combatants_actor ON combatants (actor_id);
+
+-- Стек Undo трекера боя (снимок раунда, участников, привязок и состояния токенов)
+CREATE TABLE IF NOT EXISTS combat_undo (
+  id          BIGSERIAL PRIMARY KEY,
+  campaign_id UUID NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  label       TEXT NOT NULL,
+  snapshot    JSONB NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_combat_undo_campaign ON combat_undo (campaign_id, id DESC);

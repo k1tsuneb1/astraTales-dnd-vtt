@@ -46,6 +46,9 @@ export const RollCreateSchema = z.object({
     .max(80, "Подпись должна быть не длиннее 80 символов")
     .optional(),
   isSecret: z.boolean().optional(),
+  rollKind: z.enum(["generic", "attack", "damage"]).optional(),
+  targetCombatantId: UuidSchema.nullable().optional(),
+  damageType: z.string().trim().max(40).optional(),
 });
 
 // Discriminated union по полю kind: тип на выходе полностью совпадает с HpAction
