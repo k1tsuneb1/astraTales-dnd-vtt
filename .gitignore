@@ -2,3 +2,5 @@ node_modules/
 dist/
 .env
 uploads/
+README.md
+ROADMAP.md

@@ -15,6 +15,13 @@ import {
 } from "../types/dnd";
 
 describe("actor engine", () => {
+  it("автоматический AC учитывает ЛОВ только в режиме без доспехов", () => {
+    const abilities = { str: 10, dex: 16, con: 10, int: 10, wis: 10, cha: 10 };
+    assert.equal(normalizeActorData({ abilities, ac: 17 }).ac, 17);
+    assert.equal(normalizeActorData({ abilities, ac: 17, unarmored: true }).ac, 13);
+    assert.equal(normalizeActorData({ abilities: { ...abilities, dex: 7 }, unarmored: true }).ac, 8);
+  });
+
   it("считает производные характеристики 5e", () => {
     const data = normalizeActorData({
       level: 5, // БМ = +3
@@ -31,6 +38,11 @@ describe("actor engine", () => {
     // DC = 8 + 3 + 4 = 15, атака = 3 + 4 = 7
     assert.equal(getSpellSaveDc(data), 15);
     assert.equal(getSpellAttackBonus(data), 7);
+  });
+
+  it("снижает текущие HP до нового максимума, сохраняя временные", () => {
+    const data = normalizeActorData({ hp: { current: 18, max: 12, temp: 4 } });
+    assert.deepEqual(data.hp, { current: 12, max: 12, temp: 4 });
   });
 
   it("короткий отдых восстанавливает только магию договора", () => {

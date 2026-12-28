@@ -1,4 +1,6 @@
+import { templateVertices } from "../../src/engine/area";
 import { useEffect, useRef } from "react";
+import { fitScene, zoomScale } from "../../src/engine/viewport";
 import {
   Application,
   Container,
@@ -12,9 +14,9 @@ import type {
   FogShape,
   MapPingEvent,
   MapTool,
-  PlacedTemplate,
   SceneView,
   TemplateConfig,
+  TemplateDraft,
   TemplateShape,
   TokenView,
 } from "../../src/types/map";
@@ -30,15 +32,17 @@ type Props = {
   fogShape: FogShape;
   fogBrushSize: number;
   templateConfig: TemplateConfig;
-  placedTemplates: PlacedTemplate[];
+  placedTemplates: TemplateDraft[];
+  areaTargets?: Set<string>;
   resetSignal: number;
   incomingPing: { seq: number; ping: MapPingEvent } | null;
+  onTokenMenu: (tokenId: string, x: number, y: number) => void;
   onSelectToken: (tokenId: string | null) => void;
   onSelectTarget: (combatantId: string | null) => void;
   onMoveToken: (tokenId: string, x: number, y: number) => void;
   onFogBatch: (sceneId: string, mode: "add" | "remove", cells: string[]) => void;
   onPing: (sceneId: string, xCells: number, yCells: number) => void;
-  onAddTemplate: (tpl: PlacedTemplate) => void;
+  onAddTemplate: (sceneId: string, tpl: TemplateDraft) => void;
 };
 
 type ActivePing = {
@@ -75,86 +79,13 @@ function clampCell(val: number, max: number): number {
   return Math.max(0, Math.min(Math.max(0, max - 1), val));
 }
 
-function makeId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
 
-function templateVertices(
-  shape: Exclude<TemplateShape, "circle">,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  sizeFt: number,
-  lineWidthFt: number,
-  gridPx: number
-): { points: number[]; labelX: number; labelY: number; text: string } {
-  const px = x1 * gridPx;
-  const py = y1 * gridPx;
-  let dx = (x2 - x1) * gridPx;
-  let dy = (y2 - y1) * gridPx;
-  const dist = Math.hypot(dx, dy);
-  if (dist < 0.001) {
-    dx = 1;
-    dy = 0;
-  } else {
-    dx /= dist;
-    dy /= dist;
-  }
-  const perpX = -dy;
-  const perpY = dx;
-  const len = (sizeFt / 5) * gridPx;
 
-  if (shape === "cone") {
-    // В D&D 5e ширина основания конуса на дистанции L равна L
-    const halfW = len / 2;
-    const bx = px + dx * len;
-    const by = py + dy * len;
-    return {
-      points: [
-        px,
-        py,
-        bx + perpX * halfW,
-        by + perpY * halfW,
-        bx - perpX * halfW,
-        by - perpY * halfW,
-      ],
-      labelX: px + dx * len * 0.62,
-      labelY: py + dy * len * 0.62,
-      text: `Конус ${sizeFt} фт`,
-    };
-  }
-
-  const halfW = shape === "cube" ? len / 2 : ((lineWidthFt / 5) * gridPx) / 2;
-  const ex = px + dx * len;
-  const ey = py + dy * len;
-  return {
-    points: [
-      px + perpX * halfW,
-      py + perpY * halfW,
-      ex + perpX * halfW,
-      ey + perpY * halfW,
-      ex - perpX * halfW,
-      ey - perpY * halfW,
-      px - perpX * halfW,
-      py - perpY * halfW,
-    ],
-    labelX: (px + ex) / 2,
-    labelY: (py + ey) / 2,
-    text:
-      shape === "cube"
-        ? `Куб ${sizeFt} фт`
-        : `Линия ${sizeFt}×${lineWidthFt} фт`,
-  };
-}
 
 function drawTemplateOn(
   gfx: Graphics,
   label: Text,
-  tpl: Omit<PlacedTemplate, "id">,
+  tpl: TemplateDraft,
   gridPx: number
 ) {
   const color = parseHex(tpl.color, 0xf97316);
@@ -209,8 +140,10 @@ export function MapCanvas({
   fogBrushSize,
   templateConfig,
   placedTemplates,
+  areaTargets,
   resetSignal,
   incomingPing,
+  onTokenMenu,
   onSelectToken,
   onSelectTarget,
   onMoveToken,
@@ -230,8 +163,11 @@ export function MapCanvas({
   const fogShapeRef = useRef<FogShape>(fogShape);
   const fogBrushSizeRef = useRef<number>(fogBrushSize);
   const templateConfigRef = useRef<TemplateConfig>(templateConfig);
-  const placedTemplatesRef = useRef<PlacedTemplate[]>(placedTemplates);
+  const placedTemplatesRef = useRef<TemplateDraft[]>(placedTemplates);
+  const areaRef = useRef(areaTargets);
+  areaRef.current = areaTargets;
   const callbacksRef = useRef({
+    onTokenMenu,
     onSelectToken,
     onSelectTarget,
     onMoveToken,
@@ -252,6 +188,7 @@ export function MapCanvas({
   templateConfigRef.current = templateConfig;
   placedTemplatesRef.current = placedTemplates;
   callbacksRef.current = {
+    onTokenMenu,
     onSelectToken,
     onSelectTarget,
     onMoveToken,
@@ -267,6 +204,7 @@ export function MapCanvas({
     redrawTemplates: () => void;
     clearToolPreview: () => void;
     centerView: () => void;
+    fitAfterResize: () => void;
     spawnPing: (ping: MapPingEvent) => void;
   } | null>(null);
 
@@ -377,20 +315,14 @@ export function MapCanvas({
       const tokenNodes = new Map<string, Container>();
       const activePings: ActivePing[] = [];
 
+      let autoFit = true;
       function centerView() {
+        autoFit = true;
         const sc = sceneRef.current;
         if (!sc) return;
-        const mapW = sc.widthCells * sc.gridPx;
-        const mapH = sc.heightCells * sc.gridPx;
-        const viewW = Math.max(100, app.screen.width);
-        const viewH = Math.max(100, app.screen.height);
-        const scale = Math.min(
-          1.25,
-          Math.max(0.28, Math.min((viewW - 120) / mapW, (viewH - 140) / mapH))
-        );
+        const { scale, x, y } = fitScene(sc, app.screen);
         world.scale.set(scale);
-        world.x = (viewW - mapW * scale) / 2;
-        world.y = (viewH - mapH * scale) / 2;
+        world.position.set(x, y);
       }
 
       function redrawScene() {
@@ -412,6 +344,14 @@ export function MapCanvas({
             const sprite = new Sprite(tex);
             sprite.width = mapW;
             sprite.height = mapH;
+            // Смещаем подложку относительно общей системы координат клеток,
+            // чтобы туман, токены, пинги и измерения остались на одной сетке.
+            sprite.position.set(-sc.gridOffsetX, -sc.gridOffsetY);
+            if (sc.gridOffsetX || sc.gridOffsetY) {
+              const bounds = new Graphics().rect(0, 0, mapW, mapH).fill(0xffffff);
+              bgLayer.addChild(bounds);
+              sprite.mask = bounds;
+            }
             bgLayer.addChild(sprite);
           }
         }
@@ -422,7 +362,7 @@ export function MapCanvas({
         for (let y = 0; y <= sc.heightCells; y++) {
           gridLayer.moveTo(0, y * sc.gridPx).lineTo(mapW, y * sc.gridPx);
         }
-        gridLayer.stroke({ width: 1, color: 0x94a3b8, alpha: 0.22 });
+        gridLayer.stroke({ width: 1, color: 0x94a3b8, alpha: sc.gridOpacity / 100 });
 
         gridLayer.rect(0, 0, mapW, mapH).stroke({ width: 3, color: 0x475569, alpha: 0.8 });
       }
@@ -489,7 +429,7 @@ export function MapCanvas({
           const isActiveTurn =
             activeCombatantIdRef.current !== null &&
             token.combatantId === activeCombatantIdRef.current;
-          const isTarget =
+          const isTarget = areaRef.current ? areaRef.current.has(token.id) :
             targetCombatantIdRef.current !== null &&
             token.combatantId === targetCombatantIdRef.current;
 
@@ -683,6 +623,8 @@ export function MapCanvas({
       }
 
       function clearToolPreview() {
+        if (drag?.kind === "token") redrawTokens();
+        drag = null;
         fogPreviewGfx.clear();
         rulerLayer.visible = false;
         templatePreviewLayer.visible = false;
@@ -773,7 +715,7 @@ export function MapCanvas({
       // --- Обработка ввода ---
 
       type DragMode =
-        | { kind: "pan"; startX: number; startY: number; worldX: number; worldY: number }
+        | { kind: "pan"; menuToken?: string; startX: number; startY: number; worldX: number; worldY: number }
         | { kind: "token"; token: TokenView; offsetX: number; offsetY: number }
         | { kind: "ruler"; startX: number; startY: number }
         | { kind: "template"; x1: number; y1: number; x2: number; y2: number }
@@ -917,8 +859,11 @@ export function MapCanvas({
         const wx = (sx - world.x) / world.scale.x;
         const wy = (sy - world.y) / world.scale.y;
 
-        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-        const nextScale = Math.min(3, Math.max(0.25, world.scale.x * factor));
+        if (!sceneRef.current || !e.deltaY) return;
+        const fit = fitScene(sceneRef.current, app.screen);
+        const nextScale = zoomScale(world.scale.x, fit.scale, e.deltaY);
+        if (nextScale === world.scale.x) return;
+        autoFit = false;
         world.scale.set(nextScale);
         world.x = sx - wx * nextScale;
         world.y = sy - wy * nextScale;
@@ -932,6 +877,7 @@ export function MapCanvas({
         if (e.button === 1 || e.button === 2) {
           drag = {
             kind: "pan",
+            menuToken: e.button === 2 && toolRef.current === "select" ? hitToken(wp.x, wp.y)?.id : undefined,
             startX: e.clientX,
             startY: e.clientY,
             worldX: world.x,
@@ -1005,10 +951,6 @@ export function MapCanvas({
           }
 
           callbacksRef.current.onSelectToken(hit.id);
-          // Для игрока обычный клик по чужому токену сразу берёт его в цель
-          if (!isGmRef.current && !hit.canMove && hit.combatantId) {
-            callbacksRef.current.onSelectTarget(hit.combatantId);
-          }
 
           if (hit.canMove) {
             const node = tokenNodes.get(hit.id);
@@ -1060,6 +1002,9 @@ export function MapCanvas({
         if (!sc) return;
 
         if (drag.kind === "pan") {
+          if (drag.menuToken && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+          drag.menuToken = undefined;
+          autoFit = false;
           world.x = drag.worldX + (e.clientX - drag.startX);
           world.y = drag.worldY + (e.clientY - drag.startY);
           return;
@@ -1068,7 +1013,13 @@ export function MapCanvas({
         const wp = screenToWorld(e.clientX, e.clientY);
 
         if (drag.kind === "token") {
-          const node = tokenNodes.get(drag.token.id);
+          const id = drag.token.id;
+          if (!tokensRef.current.some(t => t.id === id && t.canMove)) {
+            drag = null;
+            redrawTokens();
+            return;
+          }
+          const node = tokenNodes.get(id);
           if (node) {
             node.x = wp.x - drag.offsetX;
             node.y = wp.y - drag.offsetY;
@@ -1115,6 +1066,11 @@ export function MapCanvas({
         const sc = sceneRef.current;
         if (!sc) return;
 
+        if (current.kind === "pan" && current.menuToken) {
+          callbacksRef.current.onTokenMenu(current.menuToken, current.startX, current.startY);
+          return;
+        }
+
         if (current.kind === "ruler") {
           rulerLayer.visible = false;
           return;
@@ -1128,8 +1084,7 @@ export function MapCanvas({
             cfg.shape !== "circle" && dist < 0.05 ? current.x1 + 1 : current.x2;
           const y2 =
             cfg.shape !== "circle" && dist < 0.05 ? current.y1 : current.y2;
-          callbacksRef.current.onAddTemplate({
-            id: makeId(),
+          callbacksRef.current.onAddTemplate(sc.id, {
             shape: cfg.shape,
             x1: current.x1,
             y1: current.y1,
@@ -1166,6 +1121,10 @@ export function MapCanvas({
         }
 
         if (current.kind === "token") {
+          if (!tokensRef.current.some(t => t.id === current.token.id && t.canMove)) {
+            redrawTokens();
+            return;
+          }
           const node = tokenNodes.get(current.token.id);
           if (!node) return;
           const sizePx = current.token.sizeCells * sc.gridPx;
@@ -1189,6 +1148,12 @@ export function MapCanvas({
         }
       };
 
+      // Pixi меняет размер холста при разворачивании окна. Пока камера не сдвинута
+      // вручную, сохраняем всю сцену в кадре даже при смене ширины боковой панели.
+      const fitAfterResize = () => { if (autoFit) centerView(); };
+      app.renderer.on("resize", fitAfterResize);
+      window.addEventListener("pointercancel", clearToolPreview);
+      window.addEventListener("blur", clearToolPreview);
       app.canvas.addEventListener("contextmenu", onContextMenu);
       app.canvas.addEventListener("wheel", onWheel, { passive: false });
       app.canvas.addEventListener("pointerdown", onPointerDown);
@@ -1198,6 +1163,9 @@ export function MapCanvas({
       window.addEventListener("pointerup", onPointerUp);
 
       cleanupListeners = () => {
+        app.renderer.off("resize", fitAfterResize);
+        window.removeEventListener("pointercancel", clearToolPreview);
+        window.removeEventListener("blur", clearToolPreview);
         app.canvas.removeEventListener("contextmenu", onContextMenu);
         app.canvas.removeEventListener("wheel", onWheel);
         app.canvas.removeEventListener("pointerdown", onPointerDown);
@@ -1214,6 +1182,7 @@ export function MapCanvas({
         redrawTemplates,
         clearToolPreview,
         centerView,
+        fitAfterResize,
         spawnPing,
       };
 
@@ -1250,8 +1219,12 @@ export function MapCanvas({
   }, [scene, isGm]);
 
   useEffect(() => {
+    apiRef.current?.fitAfterResize();
+  }, [scene?.widthCells, scene?.heightCells, scene?.gridPx]);
+
+  useEffect(() => {
     apiRef.current?.redrawTokens();
-  }, [tokens, selectedTokenId, targetCombatantId, activeCombatantId, scene?.gridPx]);
+  }, [tokens, selectedTokenId, targetCombatantId, activeCombatantId, scene?.gridPx, areaTargets]);
 
   useEffect(() => {
     apiRef.current?.redrawTemplates();

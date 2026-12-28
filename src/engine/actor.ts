@@ -1,5 +1,6 @@
 import {
   createDefaultActorData,
+  getArmorClass,
   getProficiencyBonus,
   type ActorData,
   type SpellSlots,
@@ -16,7 +17,7 @@ export function normalizeActorData(
   const level = Math.min(20, Math.max(1, Math.floor(raw.level ?? base.level)));
   const hitDice = raw.hitDice ?? { die: 8, current: level, max: level };
 
-  return {
+  const actor = {
     ...base,
     ...raw,
     level,
@@ -42,6 +43,9 @@ export function normalizeActorData(
     portraitUrl: raw.portraitUrl ?? "",
     notes: raw.notes ?? "",
   };
+  actor.ac = getArmorClass(actor);
+  actor.hp.current = Math.min(actor.hp.current, actor.hp.max);
+  return actor;
 }
 
 // Короткий отдых в 5e: восстанавливается магия договора колдуна (кости хитов тратятся отдельно)

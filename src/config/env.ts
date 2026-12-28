@@ -17,6 +17,7 @@ const EnvSchema = z.object({
       (val) => val.startsWith("postgres://") || val.startsWith("postgresql://"),
       "DATABASE_URL должен начинаться с postgres:// или postgresql://"
     ),
+  SESSION_COOKIE_NAME: z.string().regex(/^[A-Za-z0-9_]{1,48}$/).default("astra_session"),
   CORS_ORIGIN: z.string().trim().min(1).default("http://localhost:5173"),
 });
 

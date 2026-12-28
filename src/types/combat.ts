@@ -5,6 +5,16 @@ export type HealthStatus = "healthy" | "injured" | "bloodied" | "down";
 
 // Участник боя в том виде, в котором его получает клиент.
 // Для GM все числа заполнены; для игрока у NPC/монстров hp* и ac равны null.
+export type CombatEdit = {
+  combatantId: string;
+  name: string;
+  initiative: number;
+  hpMax: number;
+  ac: number | null;
+};
+
+export type DeathSaves = { successes: number; failures: number };
+
 export type CombatantView = {
   id: string;
   actorId: string | null;
@@ -18,6 +28,8 @@ export type CombatantView = {
   healthStatus: HealthStatus;
   isHidden: boolean;
   conditions: string[];
+  durations: Record<string, number>;
+  deathSaves: DeathSaves | null;
 };
 
 // Снимок всего трекера, который сервер рассылает после каждого изменения

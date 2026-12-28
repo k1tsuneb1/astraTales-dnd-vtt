@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Socket } from "socket.io-client";
 import type {
   CombatantView,
+  CombatEdit,
   CombatStateView,
   HealthStatus,
   HpAction,
@@ -19,6 +20,7 @@ type Props = {
   socket: TypedSocket | null;
   connected: boolean;
   role: UserRole;
+  ownedActorIds: string[];
   state: CombatStateView | null;
   tokens: TokenView[];
   selectedTokenId: string | null;
@@ -40,7 +42,7 @@ const STATUS_LABELS: Record<HealthStatus, string> = {
   down: "Повержен",
 };
 
-const CONDITION_PRESETS = [
+export const CONDITION_PRESETS = [
   "Концентрация",
   "Отравлен",
   "Сбит с ног",
@@ -62,6 +64,8 @@ function CombatantCard({
   onSelectTarget,
   onLinkToken,
   onHp,
+  onDeathSave,
+  onEdit,
   onToggleCondition,
   onToggleHidden,
   onRemove,
@@ -78,10 +82,17 @@ function CombatantCard({
   onSelectTarget: () => void;
   onLinkToken: (tokenId: string | null) => void;
   onHp: (action: HpAction) => void;
-  onToggleCondition: (condition: string) => void;
+  onEdit: (edit: CombatEdit) => Promise<boolean>;
+  onDeathSave?: () => void;
+  onToggleCondition: (condition: string, rounds?: number) => void;
   onToggleHidden: () => void;
   onRemove: () => void;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [custom, setCustom] = useState("");
+  const [rounds, setRounds] = useState("");
+  const successes = item.deathSaves?.successes ?? 0;
+  const failures = item.deathSaves?.failures ?? 0;
   const [amount, setAmount] = useState("5");
   const parsedAmount = Math.max(0, Math.floor(Number(amount) || 0));
 
@@ -126,6 +137,9 @@ function CombatantCard({
         </button>
         {isGm && (
           <>
+            <button type="button" className="chip" disabled={disabled} onClick={() => setEditing(!editing)}>
+              {editing ? "Отмена" : "Правка"}
+            </button>
             <button
               type="button"
               className="chip"
@@ -147,6 +161,33 @@ function CombatantCard({
           </>
         )}
       </div>
+
+      {isGm && editing && (
+        <form className="row" onSubmit={async e => {
+          e.preventDefault();
+          const fields = new FormData(e.currentTarget);
+          const ok = await onEdit({
+            combatantId: item.id, name: String(fields.get("name")),
+            initiative: Number(fields.get("initiative")), hpMax: Number(fields.get("hpMax")),
+            ac: fields.get("ac") === "" ? null : Number(fields.get("ac")),
+          });
+          if (ok) setEditing(false);
+        }}>
+          <label className="mini-field">Имя в бою
+            <input name="name" type="text" defaultValue={item.name} required maxLength={64} />
+          </label>
+          <label className="mini-field">Инициатива
+            <input name="initiative" className="num-input" type="number" defaultValue={item.initiative} required min={-20} max={100} />
+          </label>
+          <label className="mini-field">Макс. HP
+            <input name="hpMax" className="num-input" type="number" defaultValue={item.hpMax ?? 1} required min={1} max={9999} />
+          </label>
+          <label className="mini-field">AC в бою
+            <input name="ac" className="num-input" type="number" defaultValue={item.ac ?? ""} min={0} max={99} />
+          </label>
+          <button className="chip" disabled={disabled}>Сохранить</button>
+        </form>
+      )}
 
       {/* Полоса здоровья */}
       <div className="hp-row">
@@ -176,6 +217,17 @@ function CombatantCard({
         </span>
       </div>
 
+      {item.kind === "pc" && item.hpCurrent === 0 && (
+        <div className="row">
+          {successes === 3 ? <strong>Стабилизация</strong> : failures === 3 ? <strong>Смерть</strong> : <>
+            <span className="muted">Успехи {successes}/3 · Провалы {failures}/3</span>
+            {onDeathSave && <button className="chip" disabled={disabled} onClick={onDeathSave}>
+              Спасбросок от смерти
+            </button>}
+          </>}
+        </div>
+      )}
+
       {/* Состояния */}
       {(item.conditions.length > 0 || isGm) && (
         <div className="row">
@@ -187,7 +239,7 @@ function CombatantCard({
               disabled={!isGm || disabled}
               onClick={() => isGm && onToggleCondition(cond)}
             >
-              {cond}
+              {cond}{Object.hasOwn(item.durations, cond) ? ` · ${item.durations[cond]} р.` : ""}
               {isGm ? " ×" : ""}
             </button>
           ))}
@@ -211,6 +263,27 @@ function CombatantCard({
             </select>
           )}
         </div>
+      )}
+
+      {isGm && (
+        <details>
+          <summary className="muted">Своё состояние</summary>
+          <form className="row" onSubmit={e => {
+            e.preventDefault();
+            onToggleCondition(custom.trim(), rounds ? Number(rounds) : undefined);
+            setCustom("");
+            setRounds("");
+          }}>
+            <input type="text" placeholder="Название" aria-label="Состояние" maxLength={40}
+              value={custom} onChange={e => setCustom(e.target.value)} style={{ width: "45%" }} />
+            <input type="number" className="num-input" min={1} max={100} placeholder="Раунды"
+              title="Снимается в конце собственного хода. Пустое поле — бессрочно"
+              value={rounds} onChange={e => setRounds(e.target.value)} />
+            <button className="chip" disabled={disabled || !custom.trim() || item.conditions.includes(custom.trim())}>
+              Добавить
+            </button>
+          </form>
+        </details>
       )}
 
       {/* Быстрые кнопки урона / лечения / временных хитов */}
@@ -305,6 +378,7 @@ export function CombatTracker({
   socket,
   connected,
   role,
+  ownedActorIds,
   state,
   tokens,
   selectedTokenId,
@@ -400,7 +474,8 @@ export function CombatTracker({
           <button
             type="button"
             className="chip"
-            disabled={disabled || combatants.length === 0}
+            disabled={disabled}
+            title="Пауза блокирует перемещение токенов игроками даже при пустом трекере"
             onClick={() =>
               void socket
                 ?.timeout(4000)
@@ -517,12 +592,27 @@ export function CombatTracker({
                   .then(handleAck)
                   .catch(handleRequestError)
               }
-              onToggleCondition={(condition) =>
+              onEdit={async edit => {
+                if (!socket) return false;
+                try {
+                  const ack = await socket.timeout(4000).emitWithAck("combat:edit", edit);
+                  handleAck(ack);
+                  return ack.ok;
+                } catch (err) {
+                  handleRequestError(err);
+                  return false;
+                }
+              }}
+              onDeathSave={isGm || (item.actorId && ownedActorIds.includes(item.actorId))
+                ? () => void socket?.timeout(4000).emitWithAck("combat:deathSave", { combatantId: item.id })
+                    .then(handleAck).catch(handleRequestError)
+                : undefined}
+              onToggleCondition={(condition, rounds) =>
                 void socket
                   ?.timeout(4000)
                   .emitWithAck("combat:toggleCondition", {
                     combatantId: item.id,
-                    condition,
+                    condition, rounds,
                   })
                   .then(handleAck)
                   .catch(handleRequestError)

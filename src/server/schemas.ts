@@ -30,10 +30,21 @@ const SafeImageUrlSchema = z
 
 // Авторизация при рукопожатии WebSocket
 export const SocketAuthSchema = z.object({
-  userId: UuidSchema,
+  campaignId: UuidSchema,
 });
 
-// Входящие данные для броска кубов (роль всё равно проверяется отдельно на сервере)
+export const LogPageSchema = z.object({
+  query: z.string().trim().max(120),
+  filter: z.enum(["all", "roll", "combat", "chat", "whisper"]),
+  before: z.string().regex(/^[1-9]\d{0,18}$/)
+    .refine(v => v.length < 19 || v <= "9223372036854775807").optional(),
+});
+
+export const ChatSendSchema = z.object({
+  text: z.string().trim().min(1, "Напиши сообщение").max(2000, "Максимум 2000 символов"),
+  recipientId: UuidSchema.nullable(),
+});
+
 export const RollCreateSchema = z.object({
   expression: z
     .string()
@@ -98,6 +109,13 @@ export const CombatIdSchema = z.object({
   combatantId: UuidSchema,
 });
 
+export const CombatEditSchema = CombatIdSchema.extend({
+  name: z.string().trim().min(1).max(64),
+  hpMax: CombatAddSchema.shape.hpMax,
+  initiative: CombatAddSchema.shape.initiative,
+  ac: z.number().int().min(0).max(99).nullable(),
+});
+
 export const CombatHpSchema = z.object({
   combatantId: UuidSchema,
   action: HpActionSchema,
@@ -105,6 +123,7 @@ export const CombatHpSchema = z.object({
 
 export const CombatToggleConditionSchema = z.object({
   combatantId: UuidSchema,
+  rounds: z.number().int().min(1).max(100).optional(),
   condition: z
     .string()
     .trim()
@@ -113,6 +132,7 @@ export const CombatToggleConditionSchema = z.object({
 });
 
 export const CombatTurnSchema = z.object({
+  endTurn: z.object({ combatantId: UuidSchema, round: z.number().int().positive() }).optional(),
   direction: z.enum(["next", "prev"]),
 });
 
@@ -144,8 +164,42 @@ const SlotPoolSchema = z.object({
   max: z.number().int().min(0).max(20),
 });
 
+const spellDice = z.string().max(40)
+  .transform(raw => raw.toLowerCase().replace(/\s+/g, "").replace(/(^|[+-])d/g, (_, sign) => sign + "1d"))
+  .refine(formula => !formula || (
+    formula.length <= 40 &&
+    formula.replace(/^[+-]/, "").split(/[+-]/).every(term =>
+      /^(?:[1-9]\d?d(?:4|6|8|10|12|20|100)|\d{1,4})$/.test(term))
+  ), "Укажи формулу вида 2d6+3");
+
+const AreaConfigSchema = z.object({
+  shape: z.enum(["circle", "cube", "line", "cone"]),
+  sizeFt: z.number().int().min(5).max(120).multipleOf(5),
+  lineWidthFt: z.number().int().min(5).max(30).multipleOf(5),
+});
+
+const SpellSchema = z.object({
+  favorite: z.boolean().optional(),
+  area: AreaConfigSchema.optional(),
+  id: z.string().min(1).max(64), name: z.string().trim().min(1).max(80),
+  level: z.number().int().min(0).max(9),
+  kind: z.enum(["save", "attack", "damage", "heal", "utility"]),
+  ability: AbilityKeySchema, onSave: z.enum(["half", "none"]),
+  dice: spellDice, extraDice: spellDice, addModifier: z.boolean(),
+  notes: z.string().trim().max(600),
+}).refine(s => s.dice || s.kind === "utility" || s.kind === "save", "Заполни формулу заклинания");
+
+export const SpellCastSchema = z.object({
+  actorId: UuidSchema, spellId: z.string().min(1).max(64),
+  targetId: UuidSchema.nullable(), level: z.number().int().min(0).max(9), pact: z.boolean(),
+});
+
 export const ActorDataSchema = z.object({
+  slotRevision: UuidSchema.optional(),
+  spells: z.array(SpellSchema).max(150)
+    .refine(list => new Set(list.map(s => s.id)).size === list.length, "Повтор заклинания").optional(),
   level: z.number().int().min(1).max(20),
+  unarmored: z.boolean().optional(),
   ac: z.number().int().min(0).max(99),
   proficiencyBonus: z.number().int().min(2).max(6),
   speedFt: z.number().int().min(0).max(300),
@@ -260,6 +314,10 @@ export const ActorIdSchema = z.object({
   actorId: UuidSchema,
 });
 
+export const ActorAssignSchema = ActorIdSchema.extend({
+  ownerId: UuidSchema.nullable(),
+});
+
 export const ActorRestSchema = z.object({
   actorId: UuidSchema,
   kind: z.enum(["short", "long", "hitDie"]),
@@ -268,7 +326,7 @@ export const ActorRestSchema = z.object({
 export const ActorToCombatSchema = z.object({
   actorId: UuidSchema,
   count: z.number().int().min(1).max(10).optional(),
-  initiativeMode: z.enum(["manual", "roll"]),
+  initiativeMode: z.enum(["manual", "roll", "group"]),
   initiative: z.number().int().min(-20).max(100).optional(),
   isHidden: z.boolean().optional(),
 });
@@ -304,6 +362,9 @@ export const SceneSaveSchema = z.object({
   widthCells: z.number().int().min(5, "Минимум 5 клеток").max(100, "Максимум 100"),
   heightCells: z.number().int().min(5, "Минимум 5 клеток").max(100, "Максимум 100"),
   gridPx: z.number().int().min(24, "От 24 px").max(200, "До 200 px"),
+  gridOffsetX: z.number().int().min(-200).max(200).optional(),
+  gridOffsetY: z.number().int().min(-200).max(200).optional(),
+  gridOpacity: z.number().int().min(0).max(100).optional(),
   backgroundUrl: SafeImageUrlSchema.nullable().optional(),
   setActive: z.boolean().optional(),
 });
@@ -317,6 +378,30 @@ export const SceneFogSchema = z.object({
   mode: z.enum(["add", "remove", "clear", "fill"]),
   cells: z.array(CellCoordSchema).max(2500).optional(),
 });
+
+const coordinate = z.number().finite().min(-500).max(500);
+const TemplateDraftSchema = AreaConfigSchema.extend({
+  x1: coordinate, y1: coordinate, x2: coordinate, y2: coordinate, color: HexColorSchema,
+});
+
+export const AreaCastSchema = SpellCastSchema.omit({ targetId: true }).extend({
+  sceneId: UuidSchema,
+  placement: z.union([
+    z.object({ templateId: UuidSchema }).strict(),
+    z.object({ template: TemplateDraftSchema }).strict(),
+  ]),
+}).strict();
+
+export const TemplateChangeSchema = z.discriminatedUnion("action", [
+  SceneIdSchema.extend({
+    action: z.literal("add"),
+    template: TemplateDraftSchema,
+  }),
+  SceneIdSchema.extend({
+    action: z.literal("remove"),
+    ids: z.array(UuidSchema).min(1).max(64),
+  }),
+]);
 
 export const TokenCreateSchema = z.object({
   sceneId: UuidSchema,

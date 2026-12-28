@@ -105,7 +105,7 @@ export function FloatingPanel({
   useEffect(() => {
     function onMove(e: PointerEvent) {
       const action = interactionRef.current;
-      if (!action) return;
+      if (!action || !panelRef.current) return;
 
       if (action.kind === "drag") {
         const maxX = Math.max(12, window.innerWidth - 140);
@@ -119,8 +119,9 @@ export function FloatingPanel({
         return;
       }
 
-      const maxW = Math.max(minWidth, window.innerWidth - posRef.current.x - 8);
-      const maxH = Math.max(minHeight, window.innerHeight - posRef.current.y - 8);
+      const rect = panelRef.current.getBoundingClientRect();
+      const maxW = Math.max(minWidth, window.innerWidth - rect.left - 8);
+      const maxH = Math.max(minHeight, window.innerHeight - rect.top - 8);
       const nextSize = {
         w:
           action.dir === "e" || action.dir === "se"
@@ -156,9 +157,13 @@ export function FloatingPanel({
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
     };
   }, [minWidth, minHeight, storageKey]);
 
@@ -186,10 +191,11 @@ export function FloatingPanel({
       className="floating-panel"
       style={{
         display: isOpen ? "flex" : "none",
-        left: `${pos.x}px`,
-        top: `${pos.y}px`,
+        left: `clamp(12px, ${pos.x}px, 100vw - ${size.w + 12}px)`,
+        top: `clamp(var(--panel-top), ${pos.y}px, 100vh - ${(size.h ?? minHeight) + 8}px)`,
         width: `min(${size.w}px, calc(100vw - 24px))`,
-        ...(size.h !== null ? { height: `${size.h}px` } : { maxHeight }),
+        height: size.h ?? undefined,
+        maxHeight: `min(${size.h === null ? maxHeight : "100vh"}, 100vh - var(--panel-top) - 8px)`,
         zIndex,
       }}
       onPointerDown={onFocus}
@@ -197,12 +203,12 @@ export function FloatingPanel({
       <header
         className="floating-panel-header"
         onPointerDown={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          onFocus();
+          if (e.button !== 0 || !panelRef.current || (e.target as HTMLElement).closest("button")) return;
+          const rect = panelRef.current.getBoundingClientRect();
           interactionRef.current = {
             kind: "drag",
-            dx: e.clientX - pos.x,
-            dy: e.clientY - pos.y,
+            dx: e.clientX - rect.left,
+            dy: e.clientY - rect.top,
           };
         }}
       >

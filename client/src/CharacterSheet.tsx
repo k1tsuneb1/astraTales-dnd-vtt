@@ -1,3 +1,5 @@
+import type { StartAim } from "./AreaAim";
+import { SpellBook } from "./SpellBook";
 import type { Socket } from "socket.io-client";
 import {
   ABILITIES,
@@ -5,6 +7,7 @@ import {
   createDefaultActorData,
   formatMod,
   getAbilityMod,
+  getArmorClass,
   getPassivePerception,
   getProficiencyBonus,
   getSaveBonus,
@@ -32,18 +35,22 @@ import {
   parseLongStoryShortJson,
 } from "../../src/engine/importLss";
 import { mirrorRemoteImage, uploadImageFile } from "./upload";
-import { doubleDamageDice } from "../../src/engine/attack";
+import { weaponRolls } from "../../src/engine/attack";
 import type { CombatantView } from "../../src/types/combat";
 import type { RollCreateMeta } from "../../src/types/events";
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
-type Props = {
+export type SheetProps = {
+  request?: { actorId: string; book: boolean };
   socket: TypedSocket | null;
   connected: boolean;
   currentUser: SessionUser;
   actors: ActorView[];
   targetCombatant: CombatantView | null;
+  combatants: CombatantView[];
+  onArea?: StartAim;
+  selectTarget: (id: string | null) => void;
   onRoll: (
     expression: string,
     label: string,
@@ -82,13 +89,18 @@ function actorToDraft(actor: ActorView): DraftMeta {
 }
 
 export function CharacterSheet({
-socket,
+  request,
+  socket,
   connected,
   currentUser,
   actors,
   targetCombatant,
+  combatants,
+  onArea,
+  selectTarget,
   onRoll,
-}: Props) {
+}: SheetProps) {
+  const [bookOpen, setBookOpen] = useState(false);
   const [attackMode, setAttackMode] = useState<"normal" | "adv" | "dis">("normal");
   const isGm = currentUser.role === "gm";
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -97,13 +109,14 @@ socket,
 
   const [status, setStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const layoutRef = useRef<HTMLDivElement>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const portraitInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadingPortrait, setUploadingPortrait] = useState(false);
 
   // Поля формы отправки в бой (для GM)
   const [copyCount, setCopyCount] = useState("1");
-  const [initMode, setInitMode] = useState<"roll" | "manual">("roll");
+  const [initMode, setInitMode] = useState<"roll" | "manual" | "group">("roll");
   const [manualInit, setManualInit] = useState("10");
 
   // Если сервер обновил актёра (например, после отдыха) и у пользователя нет несохранённых правок — подтягиваем свежие данные
@@ -127,6 +140,10 @@ socket,
 
     if (!dirty) {
       setDraft(actorToDraft(found));
+    } else if (draft?.id === found.id && draft.data.slotRevision !== found.data.slotRevision) {
+      const { spellSlots, pactSlots, slotRevision } = found.data;
+      setDraft(prev => prev && { ...prev, data: { ...prev.data, spellSlots, pactSlots, slotRevision } });
+      setStatus({ kind: "ok", text: "Расход ячеек обновлён с сервера. Проверь ячейки перед сохранением." });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [actors, selectedId, dirty]);
@@ -183,8 +200,7 @@ socket,
           const parsedAvatar = new URL(imported.data.portraitUrl);
           if (parsedAvatar.hostname.toLowerCase() === "hotbox.longstoryshort.app") {
             imported.data.portraitUrl = await mirrorRemoteImage(
-              imported.data.portraitUrl,
-              currentUser.id
+              imported.data.portraitUrl
             );
             mirroredLocally = true;
           }
@@ -217,13 +233,25 @@ socket,
 
   function selectActor(actor: ActorView) {
     if (dirty && !window.confirm("Есть несохранённые изменения. Переключиться без сохранения?")) {
-      return;
+      return false;
     }
     setSelectedId(actor.id);
     setDraft(actorToDraft(actor));
     setDirty(false);
     setStatus(null);
+    return true;
   }
+
+  useEffect(() => {
+    if (!request) return;
+    const actor = actors.find(a => a.id === request.actorId);
+    if (actor && (draft?.id === actor.id || selectActor(actor))) {
+      setBookOpen(request.book);
+      layoutRef.current?.closest(".floating-panel-body")?.scrollTo(0, 0);
+    }
+    // Переключаем вкладку только по запросу с карты.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request]);
 
   async function handleUploadPortrait(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -233,7 +261,7 @@ socket,
     setUploadingPortrait(true);
     setStatus(null);
     try {
-      const url = await uploadImageFile(file, currentUser.id);
+      const url = await uploadImageFile(file);
       updateData((d) => ({ ...d, portraitUrl: url }));
       setStatus({
         kind: "ok",
@@ -381,7 +409,7 @@ socket,
         : "";
       setStatus({
         kind: "ok",
-        text: `${label}: ${ack.entry.payload.result.total} (${expression})${outcomeText}`,
+        text: `${label}: ${ack.entry.payload.result?.total} (${expression})${outcomeText}`,
       });
     } else {
       setStatus({ kind: "err", text: ack.error });
@@ -437,7 +465,7 @@ socket,
   const currency = draft?.data.currency ?? { cp: 0, sp: 0, gp: 0, pp: 0 };
 
   return (
-    <div className="sheet-layout">
+    <div ref={layoutRef} className="sheet-layout">
       {/* Левая колонка: список персонажей / шаблонов */}
       <aside className="card sheet-sidebar">
         <div className="row">
@@ -585,6 +613,15 @@ socket,
               </p>
             )}
 
+            <div className="row">
+              {selectedActor && <span className="muted">Владелец · {selectedActor.ownerName ?? "не назначен"}</span>}
+              {!canEdit && <span className="badge">Только просмотр</span>}
+              <button className={bookOpen ? "chip" : "chip chip--primary"} aria-pressed={!bookOpen}
+                onClick={() => setBookOpen(false)}>Лист</button>
+              <button className={bookOpen ? "chip chip--primary" : "chip"} aria-pressed={bookOpen}
+                onClick={() => setBookOpen(true)}>Книга заклинаний ({draft.data.spells?.length ?? 0})</button>
+            </div>
+            {!bookOpen && <>
             {/* Отправка в трекер боя (только мастер) */}
             {isGm && draft.id && (
               <div className="row sheet-subbox">
@@ -603,9 +640,10 @@ socket,
                 <select
                   className="select-input"
                   value={initMode}
-                  onChange={(e) => setInitMode(e.target.value as "roll" | "manual")}
+                  onChange={(e) => setInitMode(e.target.value as "roll" | "manual" | "group")}
                 >
                   <option value="roll">Авто-иниц. (1d20+ЛОВ)</option>
+                  <option value="group">Один бросок на группу</option>
                   <option value="manual">Вручную</option>
                 </select>
                 {initMode === "manual" && (
@@ -658,18 +696,19 @@ socket,
                   }
                 />
               </label>
-              <label className="mini-field">
-                <span>AC</span>
-                <input
-                  type="number"
-                  disabled={!canEdit}
-                  className="num-input"
-                  value={draft.data.ac}
-                  onChange={(e) =>
-                    updateData((d) => ({ ...d, ac: Math.max(0, Math.floor(Number(e.target.value) || 0)) }))
-                  }
+              <div className="mini-field">
+                <label htmlFor="sheet-ac">AC</label>
+                <input id="sheet-ac" type="number" min={0} max={99} className="num-input"
+                  disabled={!canEdit || draft.data.unarmored}
+                  value={getArmorClass(draft.data)}
+                  onChange={e => updateData(d => ({ ...d, ac: Math.max(0, Math.floor(Number(e.target.value) || 0)) }))}
                 />
-              </label>
+                <label title="Без доспехов">
+                  <input type="checkbox" disabled={!canEdit} checked={draft.data.unarmored ?? false}
+                    onChange={e => updateData(d => ({ ...d, unarmored: e.target.checked }))} />
+                  10 + ЛОВ
+                </label>
+              </div>
               <label className="mini-field">
                 <span>Скорость (фт)</span>
                 <input
@@ -1024,18 +1063,7 @@ socket,
                 )}
               </div>
               {(draft.data.attacks ?? []).map((atk) => {
-                 const mod = getAbilityMod(draft.data.abilities[atk.ability]);
-                 const hitBonus = mod + (atk.proficient ? prof : 0) + atk.bonusFlat;
-                 const d20Base =
-                   attackMode === "adv"
-                     ? "2d20kh1"
-                     : attackMode === "dis"
-                       ? "2d20kl1"
-                       : "1d20";
-                 const attackExpr =
-                   hitBonus === 0 ? d20Base : `${d20Base}${formatMod(hitBonus)}`;
-                 const dmgExpr = `${atk.damageDice}${mod !== 0 ? formatMod(mod) : ""}`;
-                 const critExpr = `${doubleDamageDice(atk.damageDice)}${mod !== 0 ? formatMod(mod): ""}`;
+                const { hitBonus, attackExpr, dmgExpr, critExpr } = weaponRolls(draft.data, atk, attackMode);
                 return (
                   <div key={atk.id} className="row attack-row">
                     <input
@@ -1197,6 +1225,7 @@ socket,
               })}
             </div>
 
+            </>}
             {/* Заклинания, обычные ячейки и магия договора */}
             <div className="sheet-subbox form">
               <div className="row">
@@ -1220,10 +1249,12 @@ socket,
                     ))}
                   </select>
                 </label>
-                {spellDc !== null && <span className="badge">DC {spellDc}</span>}
+                {spellDc !== null && <span className="badge">СЛ {spellDc}</span>}
                 {spellAtk !== null && <span className="badge">Атака {formatMod(spellAtk)}</span>}
               </div>
 
+              <details key={String(bookOpen)} className="spell-settings" open={!bookOpen || undefined}>
+              <summary>Ячейки и магия договора</summary>
               <div className="slots-grid">
                 {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((lvl) => {
                   const pool = draft.data.spellSlots?.[lvl] ?? { current: 0, max: 0 };
@@ -1238,6 +1269,7 @@ socket,
                           disabled={!canEdit}
                           className="num-input"
                           style={{ width: "44px" }}
+                          aria-label={`Доступно ячеек круга ${lvl}`}
                           value={pool.current}
                           onChange={(e) => updateSlotPool(lvl, "current", Number(e.target.value))}
                         />
@@ -1249,6 +1281,7 @@ socket,
                           disabled={!canEdit}
                           className="num-input"
                           style={{ width: "44px" }}
+                          aria-label={`Максимум ячеек круга ${lvl}`}
                           value={pool.max}
                           onChange={(e) => updateSlotPool(lvl, "max", Number(e.target.value))}
                         />
@@ -1342,8 +1375,12 @@ socket,
                   </>
                 )}
               </div>
+              </details>
             </div>
-
+            {bookOpen ? <SpellBook key={draft.id ?? "new"} actorId={draft.id}
+              socket={socket} data={draft.data} canEdit={canEdit} dirty={dirty} busy={busy || !connected}
+              onArea={onArea} save={() => void handleSave()} target={targetCombatant} targets={combatants} select={selectTarget}
+              update={spells => updateData(d => ({ ...d, spells }))} /> : <>
             {/* Инвентарь, валюта и заметки */}
             <div className="sheet-subbox form">
               <div className="row">
@@ -1448,6 +1485,7 @@ socket,
                 />
               </label>
             </div>
+            </>}
           </div>
         )}
       </section>

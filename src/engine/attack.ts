@@ -1,3 +1,4 @@
+import { formatMod, getAbilityMod, getProficiencyBonus, type ActorData, type ActorAttack } from "../types/dnd";
 import type { RollResult } from "../types/dice";
 import type { AttackOutcome } from "../types/events";
 
@@ -40,4 +41,22 @@ export function doubleDamageDice(expression: string): string {
     const doubled = Math.min(100, Math.max(1, count * 2));
     return `${doubled}d${sidesStr}`;
   });
+}
+
+export type RollMode = "normal" | "adv" | "dis";
+
+export function d20Expression(bonus: number, mode: RollMode) {
+  const die = mode === "adv" ? "2d20kh1" : mode === "dis" ? "2d20kl1" : "1d20";
+  return bonus ? die + formatMod(bonus) : die;
+}
+
+export function weaponRolls(data: ActorData, attack: ActorAttack, mode: RollMode) {
+  const mod = getAbilityMod(data.abilities[attack.ability]);
+  const hitBonus = mod + (attack.proficient ? getProficiencyBonus(data.level) : 0) + attack.bonusFlat;
+  const damageBonus = mod ? formatMod(mod) : "";
+  return {
+    hitBonus, attackExpr: d20Expression(hitBonus, mode),
+    dmgExpr: attack.damageDice + damageBonus,
+    critExpr: doubleDamageDice(attack.damageDice) + damageBonus,
+  };
 }

@@ -1,0 +1,59 @@
+.lobby {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 28px 16px;
+  background:
+    radial-gradient(ellipse at 30% 0, #31336270, transparent 60%),
+    radial-gradient(ellipse at 85% 85%, #44245550, transparent 55%),
+    #0d101b;
+}
+.lobby-box, dialog.party {
+  width: min(460px, 100%);
+  border: 1px solid #383e58;
+  border-radius: 18px;
+  background: #171b2b;
+  padding: clamp(18px, 5vw, 36px);
+  box-shadow: 0 20px 70px #0005;
+  overflow-wrap: anywhere;
+}
+.lobby-box { display: grid; gap: 14px; }
+.lobby-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #e9ce96;
+  font: 32px Georgia, serif;
+  letter-spacing: 1px;
+  margin-bottom: 12px;
+}
+.lobby h1 { font-size: 19px; margin: 0; }
+.lobby label { display: grid; gap: 6px; font-size: 14px; color: #c6cce2; }
+.lobby input, .party input {
+  min-width: 0;
+  width: 100%;
+  border-radius: 8px;
+  background: #10131b;
+  border: 1px solid #30364a;
+  color: inherit;
+  font: inherit;
+  padding: 10px;
+}
+.lobby .form { gap: 16px; }
+.lobby-action, .campaign-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.campaign-link {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  text-align: left;
+  background: #262c41;
+  padding: 14px;
+}
+.campaign-link:hover { background: #323c60; }
+dialog.party { width: min(520px, 94vw); max-height: 88dvh; color: inherit; }
+.party::backdrop { background: #040617b0; }
+.party select { max-width: 42vw; }

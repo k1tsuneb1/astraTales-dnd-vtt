@@ -83,10 +83,10 @@ input[type="text"] {
 .hp-text { font-size: 13px; font-family: monospace; white-space: nowrap; }
 .hp-temp { color: #38bdf8; }
 
-.chip--primary { background: #3b5bfd; color: #fff; }
-.chip--danger { background: #7f1d1d; color: #fecaca; }
-.chip--heal { background: #14532d; color: #bbf7d0; }
-.chip--temp { background: #0c4a6e; color: #bae6fd; }
+button.chip--primary { background: #3b5bfd; color: #fff; }
+button.chip--danger { background: #7f1d1d; color: #fecaca; }
+button.chip--heal { background: #14532d; color: #bbf7d0; }
+button.chip--temp { background: #0c4a6e; color: #bae6fd; }
 
 .cond-tag {
   background: #312e81; color: #e0e7ff; border: none;
@@ -156,6 +156,7 @@ input[type="text"] {
 }
 
 /* Плавающие верхняя и боковая панели */
+.vtt-root { --panel-top: 68px; }
 .top-bar {
   position: fixed; top: 10px; left: 10px; right: 10px; z-index: 90;
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -163,8 +164,16 @@ input[type="text"] {
   background: rgba(20, 24, 34, 0.88); backdrop-filter: blur(8px);
   border: 1px solid #2d3449;
 }
+.auto-hp {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 8px; cursor: pointer;
+  font-size: 13px; background: #232838; color: #c7cde0;
+}
+.auto-hp input { margin: 0; cursor: pointer; accent-color: #54bcaa; }
+.auto-hp:has(:checked) { color: #abf7dc; background: #123d36; }
 .map-toolbar {
-  position: fixed; top: 68px; left: 10px; z-index: 85;
+  position: fixed; top: var(--panel-top); left: 10px; z-index: 15;
+  max-height: calc(100vh - var(--panel-top) - 8px); overflow-y: auto;
   display: grid; gap: 6px; padding: 8px; border-radius: 12px;
   background: rgba(20, 24, 34, 0.88); backdrop-filter: blur(8px);
   border: 1px solid #2d3449;
@@ -175,8 +184,20 @@ input[type="text"] {
   border-radius: 10px; padding: 8px 14px;
 }
 
+@media (max-width: 720px) {
+  .top-bar { padding: 6px; gap: 5px; max-height: 32vh; overflow-y: auto; }
+  .top-bar > strong, .top-bar > .spacer { display: none; }
+  .map-toolbar {
+    right: 10px; display: flex; flex-wrap: wrap; justify-content: center;
+    gap: 5px; padding: 6px; max-height: 24vh;
+  }
+  .map-toolbar > .chip { font-size: 12px; padding: 4px 7px; }
+  .top-bar > .chip { font-size: 12px; padding: 4px 7px; }
+  .top-bar > .badge { max-width: 45vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
 /* Слой плавающих окон — сам не перехватывает клики по карте */
-.overlay-layer { position: fixed; inset: 0; pointer-events: none; z-index: 20; }
+.overlay-layer { position: fixed; inset: 0; pointer-events: none; z-index: 30; }
 .floating-panel {
   position: fixed; flex-direction: column; pointer-events: auto;
   background: rgba(22, 26, 37, 0.94); backdrop-filter: blur(10px);
@@ -186,7 +207,7 @@ input[type="text"] {
 .floating-panel-header {
   display: flex; align-items: center; justify-content: space-between;
   padding: 8px 12px; background: #1d2232; border-bottom: 1px solid #2f364b;
-  cursor: move; user-select: none; flex-shrink: 0;
+  cursor: move; user-select: none; touch-action: none; flex-shrink: 0;
 }
 .floating-panel-body { padding: 12px; overflow-y: auto; flex: 1; }
 
@@ -251,10 +272,15 @@ input[type="text"] {
   align-items: center;
   gap: 8px;
   pointer-events: none;
-  max-width: calc(100vw - 220px);
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - var(--panel-top) - 24px);
 }
 
 .tool-popover {
+  max-width: 100%;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   pointer-events: auto;
   padding: 6px 10px;
   background: rgba(15, 23, 42, 0.92);
@@ -262,6 +288,12 @@ input[type="text"] {
   border-radius: 10px;
   backdrop-filter: blur(8px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+@media (max-width: 720px) {
+  .map-bottom-dock { bottom: 8px; }
+  .tool-popover.row { padding: 6px; gap: 5px; justify-content: center; }
+  .tool-popover .chip { font-size: 12px; padding: 4px 7px; }
 }
 
 .outcome-badge {
@@ -306,3 +338,12 @@ input[type="text"] {
   border-top: 1px solid rgba(148, 163, 184, 0.16);
   gap: 6px;
 }
+
+.journal-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.journal-controls > * { min-width: 0; }
+.journal-label { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-panel .entry-head { flex-wrap: wrap; overflow-wrap: anywhere; }
+.chat-panel .entry-body > div { min-width: 0; }
+.chat-panel .log { overflow-anchor: none; }
+.chat-panel button[aria-pressed="true"] { background: #394590; color: white; }
+.chat-panel .notes-area { min-width: 0; width: 100%; }

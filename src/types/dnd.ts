@@ -1,3 +1,4 @@
+import type { TemplateConfig, TemplateDraft } from "./map";
 export type UserRole = "gm" | "player";
 export type ActorKind = "pc" | "npc" | "monster";
 export type AbilityKey = "str" | "dex" | "con" | "int" | "wis" | "cha";
@@ -109,9 +110,40 @@ export type Currency = {
   pp: number; // Платиновые
 };
 
+export type Spell = {
+  favorite?: boolean;
+  area?: TemplateConfig;
+  id: string;
+  name: string;
+  level: number;
+  kind: "save" | "attack" | "damage" | "heal" | "utility";
+  ability: AbilityKey;
+  onSave: "half" | "none";
+  dice: string;
+  extraDice: string;
+  addModifier: boolean;
+  notes: string;
+};
+
+export type SpellCast = {
+  actorId: string;
+  spellId: string;
+  targetId: string | null;
+  level: number;
+  pact: boolean;
+};
+
+export type AreaCast = Omit<SpellCast, "targetId"> & {
+  sceneId: string;
+  placement: { template: TemplateDraft } | { templateId: string };
+};
+
 export type ActorData = {
+  spells?: Spell[];
+  slotRevision?: string;
   level: number;
   ac: number;
+  unarmored?: boolean;
   proficiencyBonus: number;
   speedFt: number;
   abilities: Abilities;
@@ -163,7 +195,7 @@ export type ActorRestInput = {
 export type ActorToCombatInput = {
   actorId: string;
   count?: number;
-  initiativeMode: "manual" | "roll";
+  initiativeMode: "manual" | "roll" | "group";
   initiative?: number;
   isHidden?: boolean;
 };
@@ -190,6 +222,10 @@ export function getProficiencyBonus(level: number): number {
 
 export function formatMod(mod: number): string {
   return mod >= 0 ? `+${mod}` : `${mod}`;
+}
+
+export function getArmorClass(data: ActorData): number {
+  return data.unarmored ? 10 + getAbilityMod(data.abilities.dex) : data.ac;
 }
 
 export function getSaveBonus(data: ActorData, ability: AbilityKey): number {
@@ -230,6 +266,7 @@ export function createDefaultActorData(): ActorData {
     speedFt: 30,
     abilities: { str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10 },
     hp: { current: 10, max: 10, temp: 0 },
+    spells: [],
     spellSlots: {},
     effects: [],
     className: "",

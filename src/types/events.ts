@@ -1,6 +1,8 @@
 import type { RollResult } from "./dice";
 import type {
   ActorKind,
+  SpellCast,
+  AreaCast,
   ActorRestAck,
   ActorRestInput,
   ActorSaveAck,
@@ -9,13 +11,14 @@ import type {
   ActorView,
   UserRole,
 } from "./dnd";
-import type { CombatStateView, HpAction, SimpleAck } from "./combat";
+import type { CombatEdit, CombatStateView, HpAction, SimpleAck } from "./combat";
 import type {
   MapFogInput,
   MapPingEvent,
   MapSaveAck,
   MapStateView,
   SceneSaveInput,
+  TemplateChangeInput,
   TokenCreateInput,
   TokenUpdateInput,
   TokenToCombatInput,
@@ -27,6 +30,9 @@ export type SessionUser = {
   name: string;
   role: UserRole;
 };
+
+export type Campaign = SessionUser & { campaignName: string };
+export type LobbyState = { name: string; campaigns: Campaign[] };
 
 export type RollKind = "generic" | "attack" | "damage";
 export type AttackOutcome = "crit" | "hit" | "miss" | "fumble" | "unknown";
@@ -61,7 +67,19 @@ export type CombatLogEntry = {
   userName: string | null;
   payload: {
     label: string;
-    result: RollResult;
+    recipientName?: string;
+    result?: RollResult;
+    autoApplied?: boolean;
+    concentrationDc?: number;
+    spell?: {
+      areaTokenId?: string;
+      check?: RollResult;
+      needsRuling?: boolean;
+      hideCheck?: boolean;
+      outcome: string;
+      amount: number;
+      heal: boolean;
+    };
     rollKind?: RollKind;
     attackCheck?: AttackCheckMeta;
     damageMeta?: DamageRollMeta;
@@ -73,8 +91,20 @@ export type RollAck =
   | { ok: true; entry: CombatLogEntry }
   | { ok: false; error: string };
 
+export const LOG_PAGE_SIZE = 50;
+export type LogFilter = "all" | "roll" | "combat" | "chat" | "whisper";
+export type LogPageRequest = { query: string; filter: LogFilter; before?: string };
+export type LogPage = { entries: CombatLogEntry[]; hasMore: boolean };
+export type LogPageAck = ({ ok: true } & LogPage) | { ok: false; error: string };
+
 // События от клиента к серверу
 export interface ClientToServerEvents {
+  "combat:auto": (enabled: boolean, callback: (ack: SimpleAck) => void) => void;
+  "log:page": (input: LogPageRequest, callback: (ack: LogPageAck) => void) => void;
+  "chat:send": (
+    input: { text: string; recipientId: string | null },
+    callback: (ack: SimpleAck) => void
+  ) => void;
   "roll:create": (
     input: {
       expression: string;
@@ -97,6 +127,7 @@ export interface ClientToServerEvents {
     },
     callback: (ack: SimpleAck) => void
   ) => void;
+  "combat:edit": (input: CombatEdit, callback: (ack: SimpleAck) => void) => void;
   "combat:remove": (
     input: { combatantId: string },
     callback: (ack: SimpleAck) => void
@@ -105,8 +136,12 @@ export interface ClientToServerEvents {
     input: { combatantId: string; action: HpAction },
     callback: (ack: SimpleAck) => void
   ) => void;
+  "combat:deathSave": (
+    input: { combatantId: string },
+    callback: (ack: SimpleAck) => void
+  ) => void;
   "combat:toggleCondition": (
-    input: { combatantId: string; condition: string },
+    input: { combatantId: string; condition: string; rounds?: number },
     callback: (ack: SimpleAck) => void
   ) => void;
   "combat:toggleHidden": (
@@ -114,7 +149,7 @@ export interface ClientToServerEvents {
     callback: (ack: SimpleAck) => void
   ) => void;
   "combat:turn": (
-    input: { direction: "next" | "prev" },
+    input: { direction: "next" | "prev"; endTurn?: { combatantId: string; round: number } },
     callback: (ack: SimpleAck) => void
   ) => void;
   "combat:toggleActive": (
@@ -123,6 +158,12 @@ export interface ClientToServerEvents {
   ) => void;
   "combat:clear": (callback: (ack: SimpleAck) => void) => void;
   "combat:undo": (callback: (ack: SimpleAck) => void) => void;
+  "actor:assign": (
+    input: { actorId: string; ownerId: string | null },
+    callback: (ack: SimpleAck) => void
+  ) => void;
+  "spell:area": (input: AreaCast, callback: (ack: SimpleAck) => void) => void;
+  "spell:cast": (input: SpellCast, callback: (ack: RollAck) => void) => void;
   "actor:save": (
     input: ActorSaveInput,
     callback: (ack: ActorSaveAck) => void
@@ -151,6 +192,7 @@ export interface ClientToServerEvents {
     input: { sceneId: string },
     callback: (ack: SimpleAck) => void
   ) => void;
+  "scene:templates": (input: TemplateChangeInput, callback: (ack: SimpleAck) => void) => void;
   "scene:fog": (
     input: MapFogInput,
     callback: (ack: SimpleAck) => void
@@ -167,6 +209,7 @@ export interface ClientToServerEvents {
     input: TokenUpdateInput,
     callback: (ack: SimpleAck) => void
   ) => void;
+  "token:duplicate": (input: { tokenId: string }, callback: (ack: MapSaveAck) => void) => void;
   "token:delete": (
     input: { tokenId: string },
     callback: (ack: SimpleAck) => void
@@ -187,9 +230,11 @@ export interface ClientToServerEvents {
 
 // События от сервера к клиенту
 export interface ServerToClientEvents {
-  "log:history": (entries: CombatLogEntry[]) => void;
+  "combat:auto": (enabled: boolean) => void;
+  "log:history": (entries: CombatLogEntry[], hasMore: boolean) => void;
   "log:new": (entry: CombatLogEntry) => void;
   "combat:state": (state: CombatStateView) => void;
+  "campaign:members": (members: SessionUser[]) => void;
   "actors:state": (actors: ActorView[]) => void;
   "map:state": (state: MapStateView) => void;
   "map:ping": (ping: MapPingEvent) => void;
@@ -197,4 +242,6 @@ export interface ServerToClientEvents {
 
 export interface SocketData {
   user: SessionUser;
+  sessionHash: string;
+  expiresAt: number;
 }

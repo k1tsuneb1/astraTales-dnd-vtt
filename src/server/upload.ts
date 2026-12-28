@@ -2,12 +2,10 @@ import type { FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { pool } from "../db/pool";
+import { getSession } from "./auth";
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 МБ
 const UPLOAD_DIR = path.resolve(process.cwd(), "uploads");
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_FILE_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/i;
 
@@ -57,16 +55,6 @@ function detectImageType(buf: Buffer): DetectedImage | null {
     return { ext: "webp", mime: "image/webp" };
   }
   return null;
-}
-
-async function requireUser(userIdHeader: unknown): Promise<{ id: string } | null> {
-  const userId = typeof userIdHeader === "string" ? userIdHeader.trim() : "";
-  if (!UUID_RE.test(userId)) return null;
-  const res = await pool.query<{ id: string }>(
-    "SELECT id FROM users WHERE id = $1",
-    [userId]
-  );
-  return res.rows[0] ?? null;
 }
 
 async function saveImageBuffer(buf: Buffer): Promise<string> {
@@ -142,7 +130,7 @@ export function registerUploadRoutes(app: FastifyInstance): void {
     "/api/upload",
     { bodyLimit: MAX_UPLOAD_BYTES },
     async (req, reply) => {
-      const user = await requireUser(req.headers["x-user-id"]);
+      const user = await getSession(req.headers.cookie);
       if (!user) {
         return reply
           .code(401)
@@ -170,7 +158,7 @@ export function registerUploadRoutes(app: FastifyInstance): void {
   app.post<{ Body: { url?: unknown } }>(
     "/api/upload/from-url",
     async (req, reply) => {
-      const user = await requireUser(req.headers["x-user-id"]);
+      const user = await getSession(req.headers.cookie);
       if (!user) {
         return reply
           .code(401)

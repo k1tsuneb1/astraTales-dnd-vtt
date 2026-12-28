@@ -1,20 +1,25 @@
+import { randomUUID } from "node:crypto";
 import type { Server, Socket } from "socket.io";
 import { pool } from "../db/pool";
 import { normalizeActorData } from "../engine/actor";
 import type { ActorData, ActorKind } from "../types/dnd";
 import type {
   ClientToServerEvents,
+  CombatLogEntry,
   ServerToClientEvents,
   SessionUser,
   SocketData,
 } from "../types/events";
-import type { MapStateView, SceneView, TokenView } from "../types/map";
+import type { MapStateView, PlacedTemplate, SceneView, TokenView, TemplateDraft } from "../types/map";
 import {
   broadcastCombatState,
   campaignRoom,
   lockCombat,
   notifyActorsSync,
   pushCombatUndo,
+  publishEvent,
+  recordHpEdit,
+  saveUndo,
 } from "./combat";
 import {
   MapPingSchema,
@@ -22,6 +27,7 @@ import {
   SceneFogSchema,
   SceneIdSchema,
   SceneSaveSchema,
+  TemplateChangeSchema,
   TokenCreateSchema,
   TokenIdSchema,
   TokenLinkCombatantSchema,
@@ -53,7 +59,11 @@ type SceneRow = {
   width_cells: number;
   height_cells: number;
   grid_px: number;
+  grid_offset_x: number;
+  grid_offset_y: number;
+  grid_opacity: number;
   background_url: string | null;
+  templates: PlacedTemplate[];
   fog_data: string[];
   is_active: boolean;
   created_at: Date;
@@ -64,6 +74,7 @@ type TokenRow = {
   scene_id: string;
   actor_id: string | null;
   actor_owner_id: string | null;
+  movement_enabled: boolean;
   actor_kind: ActorKind | null;
   name: string;
   x: number;
@@ -78,6 +89,7 @@ type TokenRow = {
   image_url: string | null;
   combatant_id: string | null;
   combatant_kind: ActorKind | null;
+  has_sheet: boolean;
 };
 
 const KIND_COLOR: Record<ActorKind, string> = {
@@ -86,8 +98,44 @@ const KIND_COLOR: Record<ActorKind, string> = {
   monster: "#ef4444",
 };
 
+type Footprint = { x: number; y: number; size_cells: number };
+
+function nearestFreeCell(source: Footprint & { width_cells: number; height_cells: number }, tokens: Footprint[]) {
+  const { width_cells: width, height_cells: height, size_cells: size } = source;
+  const occupied = new Set<number>();
+  for (const token of tokens) {
+    for (let dy = 0; dy < token.size_cells; dy++)
+      for (let dx = 0; dx < token.size_cells; dx++)
+        occupied.add((token.y + dy) * width + token.x + dx);
+  }
+  let best: { x: number; y: number } | null = null;
+  let distance = Infinity;
+  for (let y = 0; y <= height - size; y++) {
+    nextCell: for (let x = 0; x <= width - size; x++) {
+      const d = (x - source.x) ** 2 + (y - source.y) ** 2;
+      if (d >= distance) continue;
+      for (let dy = 0; dy < size; dy++)
+        for (let dx = 0; dx < size; dx++)
+          if (occupied.has((y + dy) * width + x + dx)) continue nextCell;
+      best = { x, y };
+      distance = d;
+    }
+  }
+  return best;
+}
+
 function clampCoord(val: number, maxExclusive: number, size: number): number {
   return Math.max(0, Math.min(Math.max(0, maxExclusive - size), val));
+}
+
+export function appendTemplate(
+  scene: Pick<SceneRow, "templates" | "width_cells" | "height_cells">, tpl: TemplateDraft, ownerId: string
+) {
+  if (tpl.x1 < 0 || tpl.y1 < 0 || tpl.x1 > scene.width_cells || tpl.y1 > scene.height_cells) {
+    throw new Error("Начало шаблона должно лежать на карте");
+  }
+  if (scene.templates.length >= 64) throw new Error("На сцене уже 64 шаблона");
+  scene.templates.push({ ...tpl, id: randomUUID(), ownerId });
 }
 
 function toSceneView(row: SceneRow): SceneView {
@@ -98,7 +146,11 @@ function toSceneView(row: SceneRow): SceneView {
     widthCells: row.width_cells,
     heightCells: row.height_cells,
     gridPx: row.grid_px,
+    gridOffsetX: row.grid_offset_x,
+    gridOffsetY: row.grid_offset_y,
+    gridOpacity: row.grid_opacity,
     backgroundUrl: row.background_url,
+    templates: row.templates,
     fogCells: Array.isArray(row.fog_data) ? row.fog_data : [],
     isActive: row.is_active,
     createdAt: row.created_at.toISOString(),
@@ -106,7 +158,7 @@ function toSceneView(row: SceneRow): SceneView {
 }
 
 // Проверяем, что ВСЕ клетки, которые занимает токен (1x1..4x4), закрыты туманом
-function isTokenCoveredByFog(
+export function isTokenCoveredByFog(
   x: number,
   y: number,
   sizeCells: number,
@@ -122,8 +174,8 @@ function isTokenCoveredByFog(
 
 async function fetchCampaignScenes(campaignId: string): Promise<SceneRow[]> {
   const res = await pool.query<SceneRow>(
-    `SELECT id, campaign_id, name, width_cells, height_cells, grid_px,
-            background_url, fog_data, is_active, created_at
+    `SELECT id, campaign_id, name, width_cells, height_cells, grid_px, grid_offset_x, grid_offset_y, grid_opacity,
+            background_url, fog_data, templates, is_active, created_at
      FROM scenes
      WHERE campaign_id = $1
      ORDER BY created_at ASC`,
@@ -137,10 +189,14 @@ async function fetchSceneTokens(sceneId: string): Promise<TokenRow[]> {
     `SELECT t.id, t.scene_id, t.actor_id,
             a.owner_id AS actor_owner_id, a.kind AS actor_kind,
             t.combatant_id, cbt.kind AS combatant_kind,
+            COALESCE(cbt.actor_id, t.actor_id) IS NOT NULL AS has_sheet,
+            COALESCE(c.is_active, false) AS movement_enabled,
             t.name, t.x, t.y, t.size_cells,
             t.hp_current, t.hp_max, t.hp_temp,
             t.is_hidden, t.conditions, t.color, t.image_url
      FROM tokens t
+     JOIN scenes s ON s.id = t.scene_id
+     LEFT JOIN combats c ON c.campaign_id = s.campaign_id
      LEFT JOIN actors a ON a.id = t.actor_id
      LEFT JOIN combatants cbt ON cbt.id = t.combatant_id
      WHERE t.scene_id = $1
@@ -183,6 +239,7 @@ function buildMapStateForUser(
       t.combatant_kind === "pc";
 
     tokens.push({
+      hasSheet: t.has_sheet,
       id: t.id,
       sceneId: t.scene_id,
       actorId: t.actor_id,
@@ -197,7 +254,7 @@ function buildMapStateForUser(
       conditions: Array.isArray(t.conditions) ? t.conditions : [],
       color: t.color,
       imageUrl: t.image_url,
-      canMove: user.role === "gm" || isOwner,
+      canMove: user.role === "gm" || (isOwner && t.movement_enabled),
       combatantId: t.combatant_id,
     });
   }
@@ -240,6 +297,46 @@ export function registerMapHandlers(
   socket: TypedSocket,
   user: SessionUser
 ): void {
+  // Сервер выдаёт ID и фиксирует автора. Удаляем только перечисленные шаблоны,
+  // чтобы при одновременных действиях не стереть чужое новое заклинание.
+  socket.on("scene:templates", (input, callback) => {
+    const ack = typeof callback === "function" ? callback : () => {};
+    void (async () => {
+      const change = parseInput(TemplateChangeSchema, input);
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const { rows } = await client.query<Pick<SceneRow, "templates" | "width_cells" | "height_cells">>(
+          `SELECT templates, width_cells, height_cells FROM scenes
+           WHERE id = $1 AND campaign_id = $2 AND is_active FOR UPDATE`,
+          [change.sceneId, user.campaignId]
+        );
+        const scene = rows[0];
+        if (!scene) throw new Error("Сцена уже не активна");
+        let templates = scene.templates;
+        if (change.action === "add") {
+          appendTemplate(scene, change.template, user.id);
+        } else {
+          const ids = new Set(change.ids);
+          if (user.role !== "gm" && templates.some(t => ids.has(t.id) && t.ownerId !== user.id)) {
+            throw new Error("Можно убрать только свои шаблоны");
+          }
+          templates = templates.filter(t => !ids.has(t.id));
+        }
+        await client.query("UPDATE scenes SET templates = $2 WHERE id = $1",
+          [change.sceneId, JSON.stringify(templates)]);
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+      await broadcastMapState(io, user.campaignId);
+      ack({ ok: true });
+    })().catch(err => ack({ ok: false, error: err.message }));
+  });
+
   // Создание или редактирование сцены (только GM)
   socket.on("scene:save", (input, callback) => {
     const ack = typeof callback === "function" ? callback : () => {};
@@ -269,8 +366,9 @@ export function registerMapHandlers(
           }
 
           const inserted = await client.query<{ id: string }>(
-            `INSERT INTO scenes (campaign_id, name, width_cells, height_cells, grid_px, background_url, is_active)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            `INSERT INTO scenes (campaign_id, name, width_cells, height_cells, grid_px, background_url, is_active,
+                grid_offset_x, grid_offset_y, grid_opacity)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id`,
             [
               user.campaignId,
@@ -280,6 +378,7 @@ export function registerMapHandlers(
               data.gridPx,
               bgUrl,
               shouldActivate,
+              data.gridOffsetX ?? 0, data.gridOffsetY ?? 0, data.gridOpacity ?? 22,
             ]
           );
           sceneId = inserted.rows[0].id;
@@ -298,6 +397,9 @@ export function registerMapHandlers(
                  height_cells = $5,
                  grid_px = $6,
                  background_url = $7,
+                 grid_offset_x = COALESCE($9, grid_offset_x),
+                 grid_offset_y = COALESCE($10, grid_offset_y),
+                 grid_opacity = COALESCE($11, grid_opacity),
                  is_active = CASE WHEN $8::boolean THEN true ELSE is_active END
              WHERE id = $1 AND campaign_id = $2
              RETURNING id`,
@@ -310,6 +412,7 @@ export function registerMapHandlers(
               data.gridPx,
               bgUrl,
               data.setActive === true,
+              data.gridOffsetX, data.gridOffsetY, data.gridOpacity,
             ]
           );
           if (updated.rowCount === 0) throw new Error("Сцена не найдена");
@@ -562,37 +665,61 @@ export function registerMapHandlers(
     void (async () => {
       const data = parseInput(TokenMoveSchema, input);
 
-      const res = await pool.query<{
-        id: string;
-        size_cells: number;
-        width_cells: number;
-        height_cells: number;
-        actor_owner_id: string | null;
-      }>(
-        `SELECT t.id, t.size_cells, s.width_cells, s.height_cells,
-                a.owner_id AS actor_owner_id
-         FROM tokens t
-         JOIN scenes s ON s.id = t.scene_id
-         LEFT JOIN actors a ON a.id = t.actor_id
-         WHERE t.id = $1 AND s.campaign_id = $2`,
-        [data.tokenId, user.campaignId]
-      );
-      const row = res.rows[0];
-      if (!row) throw new Error("Токен не найден");
-
-      if (user.role !== "gm" && row.actor_owner_id !== user.id) {
-        throw new Error("Нет прав на перемещение этого токена");
+      const client = await pool.connect();
+      let moved = false;
+      try {
+        await client.query("BEGIN");
+        const combat = await lockCombat(user.campaignId, client);
+        if (user.role !== "gm" && !combat.is_active) {
+          throw new Error("На паузе перемещать токены может только мастер");
+        }
+        const res = await client.query<{
+          name: string;
+          x: number;
+          y: number;
+          size_cells: number;
+          width_cells: number;
+          height_cells: number;
+          actor_owner_id: string | null;
+          is_active: boolean;
+          is_hidden: boolean;
+        }>(
+          `SELECT t.name, t.x, t.y, t.size_cells, t.is_hidden,
+                  s.width_cells, s.height_cells, s.is_active, a.owner_id AS actor_owner_id
+           FROM tokens t
+           JOIN scenes s ON s.id = t.scene_id
+           LEFT JOIN actors a ON a.id = t.actor_id
+           WHERE t.id = $1 AND s.campaign_id = $2
+           FOR UPDATE OF t, s`,
+          [data.tokenId, user.campaignId]
+        );
+        const row = res.rows[0];
+        if (!row || (user.role !== "gm" &&
+            (!row.is_active || row.is_hidden || row.actor_owner_id !== user.id))) {
+          throw new Error("Нет прав на перемещение этого токена");
+        }
+        const x = clampCoord(data.x, row.width_cells, row.size_cells);
+        const y = clampCoord(data.y, row.height_cells, row.size_cells);
+        moved = x !== row.x || y !== row.y;
+        if (moved) {
+          await saveUndo(user.campaignId, `Перемещение — ${row.name}`, {
+            move: { tokenId: data.tokenId, x: row.x, y: row.y },
+          }, client);
+          await client.query("UPDATE tokens SET x = $2, y = $3 WHERE id = $1", [
+            data.tokenId, x, y,
+          ]);
+        }
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
       }
-
-      const x = clampCoord(data.x, row.width_cells, row.size_cells);
-      const y = clampCoord(data.y, row.height_cells, row.size_cells);
-
-      await pool.query("UPDATE tokens SET x = $2, y = $3 WHERE id = $1", [
-        row.id,
-        x,
-        y,
-      ]);
-      await broadcastMapState(io, user.campaignId);
+      if (moved) {
+        await broadcastMapState(io, user.campaignId);
+        await broadcastCombatState(io, user.campaignId);
+      }
       ack({ ok: true });
     })().catch((err) => {
       ack({ ok: false, error: err instanceof Error ? err.message : "Ошибка перемещения" });
@@ -606,11 +733,11 @@ export function registerMapHandlers(
       if (user.role !== "gm") throw new Error("Редактировать токены может только мастер");
       const data = parseInput(TokenUpdateSchema, input);
       let syncedCombat = false;
+      let hpEvent: CombatLogEntry | undefined;
       let syncedActors = false;
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        let syncedActors = false;
         const touchesCombat =
           data.isHidden !== undefined ||
           data.hpCurrent !== undefined ||
@@ -622,6 +749,9 @@ export function registerMapHandlers(
           id: string;
           actor_id: string | null;
           actor_kind: ActorKind | null;
+          actor_hp: ActorData["hp"] | null;
+          combatant_kind: ActorKind | null;
+          hp_temp: number;
           combatant_id: string | null;
           x: number;
           y: number;
@@ -635,13 +765,15 @@ export function registerMapHandlers(
           hp_current: number | null;
           hp_max: number | null;
         }>(
-          `SELECT t.id, t.actor_id, a.kind AS actor_kind, t.combatant_id,
+          `SELECT t.id, t.actor_id, a.kind AS actor_kind, a.data->'hp' AS actor_hp,
+                  cbt.kind AS combatant_kind, t.hp_temp, t.combatant_id,
                   t.x, t.y, t.size_cells, t.name, t.color,
                   t.is_hidden, t.image_url, t.hp_current, t.hp_max,
                   s.width_cells, s.height_cells
            FROM tokens t
            JOIN scenes s ON s.id = t.scene_id
            LEFT JOIN actors a ON a.id = t.actor_id
+           LEFT JOIN combatants cbt ON cbt.id = t.combatant_id
            WHERE t.id = $1 AND s.campaign_id = $2
            FOR UPDATE OF t`,
           [data.tokenId, user.campaignId]
@@ -653,22 +785,27 @@ export function registerMapHandlers(
         const nextX = clampCoord(cur.x, cur.width_cells, nextSize);
         const nextY = clampCoord(cur.y, cur.height_cells, nextSize);
         const nextHidden = data.isHidden ?? cur.is_hidden;
-        const nextHpCurrent =
-          data.hpCurrent !== undefined ? data.hpCurrent : cur.hp_current;
+        const changesHp = data.hpCurrent !== undefined || data.hpMax !== undefined;
+        const requestedHp = data.hpCurrent !== undefined ? data.hpCurrent : cur.hp_current;
         const nextHpMax = data.hpMax !== undefined ? data.hpMax : cur.hp_max;
-        const willUpdateCombat =
-          Boolean(cur.combatant_id) &&
-          (data.isHidden !== undefined ||
-            ((data.hpCurrent !== undefined || data.hpMax !== undefined) &&
-              nextHpCurrent !== null &&
-              nextHpMax !== null));
-
-        if (willUpdateCombat) {
-          await pushCombatUndo(
-            user.campaignId,
-            `Правка токена «${cur.name}»`,
-            client
-          );
+        const nextHpCurrent = changesHp && requestedHp !== null && nextHpMax !== null
+          ? Math.min(requestedHp, nextHpMax) : requestedHp;
+        if (changesHp) {
+          if (nextHpCurrent === null || nextHpMax === null) {
+            throw new Error("Укажи текущее и максимальное HP");
+          }
+          const publicPc = (cur.actor_kind === "pc" || cur.combatant_kind === "pc") &&
+            (!cur.actor_kind || cur.actor_kind === "pc") &&
+            (!cur.combatant_kind || cur.combatant_kind === "pc");
+          hpEvent = await recordHpEdit(client, user, "Карта", cur.name,
+            { current: cur.hp_current, max: cur.hp_max, temp: cur.hp_temp },
+            { current: nextHpCurrent, max: nextHpMax, temp: cur.hp_temp },
+            cur.is_hidden || nextHidden || !publicPc);
+        }
+        if (hpEvent || (cur.combatant_id && nextHidden !== cur.is_hidden)) {
+          const linked = hpEvent && cur.actor_id && cur.actor_kind === "pc" && cur.actor_hp
+            ? { actorId: cur.actor_id, hp: cur.actor_hp } : undefined;
+          await pushCombatUndo(user.campaignId, `Правка токена «${cur.name}»`, client, undefined, linked);
         }
         await client.query(
           `UPDATE tokens
@@ -702,18 +839,20 @@ export function registerMapHandlers(
             syncedCombat = true;
           }
           if (
-            (data.hpCurrent !== undefined || data.hpMax !== undefined) &&
+            hpEvent &&
             nextHpCurrent !== null &&
             nextHpMax !== null
           ) {
-            const safeMax = Math.max(1, nextHpMax);
-            const safeCur = Math.max(0, Math.min(safeMax, nextHpCurrent));
             await client.query(
               `UPDATE combatants cbt
                SET hp_current = $2, hp_max = $3
                FROM combats c
                WHERE cbt.id = $1 AND c.id = cbt.combat_id AND c.campaign_id = $4`,
-              [cur.combatant_id, safeCur, safeMax, user.campaignId]
+              [cur.combatant_id, nextHpCurrent, nextHpMax, user.campaignId]
+            );
+            await client.query(
+              `UPDATE tokens SET hp_current = $2, hp_max = $3 WHERE combatant_id = $1`,
+              [cur.combatant_id, nextHpCurrent, nextHpMax]
             );
             syncedCombat = true;
           }
@@ -721,12 +860,10 @@ export function registerMapHandlers(
         if (
           cur.actor_id &&
           cur.actor_kind === "pc" &&
-          (data.hpCurrent !== undefined || data.hpMax !== undefined) &&
+          hpEvent &&
           nextHpCurrent !== null &&
           nextHpMax !== null
         ) {
-          const safeMax = Math.max(1, nextHpMax);
-          const safeCur = Math.max(0, Math.min(safeMax, nextHpCurrent));
           const upd = await client.query(
             `UPDATE actors
             SET data = jsonb_set(
@@ -740,9 +877,17 @@ export function registerMapHandlers(
                 ),
                 updated_at = now()
             WHERE id = $1 AND campaign_id = $4 AND kind = 'pc'`,
-            [cur.actor_id, safeCur, safeMax, user.campaignId]
+            [cur.actor_id, nextHpCurrent, nextHpMax, user.campaignId]
           );
           if ((upd.rowCount ?? 0) > 0) syncedActors = true;
+          await client.query(
+            "UPDATE tokens SET hp_current = $2, hp_max = $3 WHERE actor_id = $1",
+            [cur.actor_id, nextHpCurrent, nextHpMax]
+          );
+          await client.query(
+            "UPDATE combatants SET hp_current = $2, hp_max = $3 WHERE actor_id = $1 AND kind = 'pc'",
+            [cur.actor_id, nextHpCurrent, nextHpMax]
+          );
         }
 
         await client.query("COMMIT");
@@ -754,7 +899,8 @@ export function registerMapHandlers(
       }
 
       await broadcastMapState(io, user.campaignId);
-      if (syncedCombat) await broadcastCombatState(io, user.campaignId);
+      if (hpEvent) publishEvent(io, user.campaignId, hpEvent);
+      if (syncedCombat || hpEvent) await broadcastCombatState(io, user.campaignId);
       if (syncedActors) await notifyActorsSync(user.campaignId);
       ack({ ok: true });
     })().catch((err) => {
@@ -763,6 +909,46 @@ export function registerMapHandlers(
         error: err instanceof Error ? err.message : "Ошибка обновления токена",
       });
     });
+  });
+
+  // Копия с тем же листом, но без привязки к существующему участнику боя.
+  socket.on("token:duplicate", async (input, callback) => {
+    if (typeof callback !== "function") return;
+    try {
+      if (user.role !== "gm") throw new Error("Копировать токены может только мастер");
+      const { tokenId } = parseInput(TokenIdSchema, input);
+      const client = await pool.connect();
+      let id: string;
+      try {
+        await client.query("BEGIN");
+        const { rows: [source] } = await client.query<{
+          scene_id: string; x: number; y: number; size_cells: number; width_cells: number; height_cells: number;
+        }>(`SELECT t.scene_id, t.x, t.y, t.size_cells, s.width_cells, s.height_cells
+            FROM tokens t JOIN scenes s ON s.id=t.scene_id
+            WHERE t.id=$1 AND s.campaign_id=$2 AND s.is_active FOR UPDATE OF s, t`,
+          [tokenId, user.campaignId]);
+        if (!source) throw new Error("Токен недоступен на активной сцене");
+        const { rows } = await client.query<{x: number; y: number; size_cells: number}>(
+          "SELECT x, y, size_cells FROM tokens WHERE scene_id=$1", [source.scene_id]);
+        const cell = nearestFreeCell(source, rows);
+        if (!cell) throw new Error("На сцене нет свободного места для копии");
+        const result = await client.query<{id: string}>(
+          `INSERT INTO tokens (scene_id, actor_id, name, x, y, size_cells, hp_current, hp_max, hp_temp,
+             conditions, is_hidden, color, image_url)
+           SELECT scene_id, actor_id, left(name, 52) || ' (копия)', $2, $3, size_cells, hp_current, hp_max, hp_temp,
+             conditions, is_hidden, color, image_url FROM tokens WHERE id=$1 RETURNING id`,
+          [tokenId, cell.x, cell.y]);
+        id = result.rows[0].id;
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally { client.release(); }
+      await broadcastMapState(io, user.campaignId);
+      callback({ ok: true, id });
+    } catch (error) {
+      callback({ ok: false, error: error instanceof Error ? error.message : "Ошибка создания копии" });
+    }
   });
 
   socket.on("token:delete", (input, callback) => {
@@ -923,20 +1109,20 @@ export function registerMapHandlers(
           is_hidden: boolean;
           conditions: string[];
           actor_kind: ActorKind | null;
-          actor_id: string | null; // ← добавлено
+          actor_id: string | null;
           actor_data: Partial<ActorData> | null;
-      }>(
-        `SELECT t.id, t.name, t.actor_id, t.combatant_id, t.hp_current, t.hp_max, t.hp_temp,
-                t.is_hidden, t.conditions,
-                a.kind AS actor_kind, a.data AS actor_data
-         FROM tokens t
-         JOIN scenes s ON s.id = t.scene_id
-         LEFT JOIN actors a ON a.id = t.actor_id
-         WHERE t.id = $1 AND s.campaign_id = $2
-         FOR UPDATE OF t`,
-        [data.tokenId, user.campaignId]
-      );
-      const token = tokenRes.rows[0];
+        }>(
+          `SELECT t.id, t.name, t.actor_id, t.combatant_id, t.hp_current, t.hp_max, t.hp_temp,
+                  t.is_hidden, t.conditions,
+                  a.kind AS actor_kind, a.data AS actor_data
+           FROM tokens t
+           JOIN scenes s ON s.id = t.scene_id
+           LEFT JOIN actors a ON a.id = t.actor_id
+           WHERE t.id = $1 AND s.campaign_id = $2
+           FOR UPDATE OF t`,
+          [data.tokenId, user.campaignId]
+        );
+        const token = tokenRes.rows[0];
         if (!token) throw new Error("Токен не найден");
         if (token.combatant_id) {
           throw new Error("Токен уже привязан к участнику боя");
@@ -964,10 +1150,11 @@ export function registerMapHandlers(
 
         const conditions = Array.isArray(token.conditions) ? token.conditions : [];
 
+        await pushCombatUndo(user.campaignId, `В бой — ${token.name}`, client);
         const inserted = await client.query<{ id: string }>(
           `INSERT INTO combatants
-             (combat_id, name, kind, initiative, hp_current, hp_max, hp_temp, ac, is_hidden, conditions)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+             (combat_id, name, kind, initiative, hp_current, hp_max, hp_temp, ac, is_hidden, conditions, actor_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
            RETURNING id`,
           [
             combat.id,
@@ -980,6 +1167,7 @@ export function registerMapHandlers(
             ac,
             token.is_hidden,
             JSON.stringify(conditions),
+            token.actor_id,
           ]
         );
         combatantId = inserted.rows[0].id;

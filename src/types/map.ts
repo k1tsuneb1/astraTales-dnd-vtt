@@ -7,14 +7,19 @@ export type SceneView = {
   widthCells: number;
   heightCells: number;
   gridPx: number;
+  gridOffsetX: number;
+  gridOffsetY: number;
+  gridOpacity: number;
   backgroundUrl: string | null;
   // Клетки тумана войны в формате "x,y" (масштабируются вместе с сеткой)
+  templates: PlacedTemplate[];
   fogCells: string[];
   isActive: boolean;
   createdAt: string;
 };
 
 export type TokenView = {
+  hasSheet: boolean;
   id: string;
   sceneId: string;
   actorId: string | null;
@@ -47,6 +52,9 @@ export type SceneSaveInput = {
   widthCells: number;
   heightCells: number;
   gridPx: number;
+  gridOffsetX?: number;
+  gridOffsetY?: number;
+  gridOpacity?: number;
   backgroundUrl?: string | null;
   setActive?: boolean;
 };
@@ -107,8 +115,7 @@ export type TemplateConfig = {
   lineWidthFt: number;
 };
 
-export type PlacedTemplate = {
-  id: string;
+export type TemplateDraft = {
   shape: TemplateShape;
   // Координаты в клетках (дробные), чтобы не съезжали при смене gridPx
   x1: number;
@@ -119,6 +126,13 @@ export type PlacedTemplate = {
   lineWidthFt: number;
   color: string;
 };
+
+export type PlacedTemplate = TemplateDraft & { id: string; ownerId: string };
+
+export type TemplateChangeInput = { sceneId: string } & (
+  | { action: "add"; template: TemplateDraft }
+  | { action: "remove"; ids: string[] }
+);
 
 export type MapSaveAck =
   | { ok: true; id: string }

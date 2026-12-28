@@ -15,7 +15,6 @@ type Props = {
   socket: TypedSocket | null;
   connected: boolean;
   isGm: boolean;
-  currentUserId: string;
   mapState: MapStateView | null;
   actors: ActorView[];
   selectedTokenId: string | null;
@@ -27,7 +26,6 @@ export function ScenePanel({
   socket,
   connected,
   isGm,
-  currentUserId,
   mapState,
   actors,
   selectedTokenId,
@@ -96,8 +94,7 @@ export function ScenePanel({
     setUploading(true);
     setStatus(null);
     try {
-      console.log("[ScenePanel] currentUserId =", currentUserId);
-      const url = await uploadImageFile(file, currentUserId);
+      const url = await uploadImageFile(file);
       await onDone(url);
     } catch (err) {
       setStatus({
@@ -252,6 +249,40 @@ export function ScenePanel({
           </div>
         )}
       </div>
+
+      {activeScene && (
+        <form className="sheet-subbox form"
+          key={[activeScene.id, activeScene.gridPx, activeScene.gridOffsetX, activeScene.gridOffsetY, activeScene.gridOpacity].join("/")}
+          onSubmit={e => {
+            e.preventDefault();
+            if (!socket) return;
+            const form = new FormData(e.currentTarget);
+            void runAck(socket.timeout(4000).emitWithAck("scene:save", {
+              id: activeScene.id, name: activeScene.name, backgroundUrl: activeScene.backgroundUrl,
+              widthCells: activeScene.widthCells, heightCells: activeScene.heightCells,
+              gridPx: Number(form.get("size")), gridOpacity: Number(form.get("opacity")),
+              gridOffsetX: Number(form.get("x")), gridOffsetY: Number(form.get("y")),
+            }), "Сетка обновлена");
+          }}>
+          <strong>Сетка активной сцены</strong>
+          <div className="row">
+            <label className="mini-field">Клетка, px
+              <input className="num-input" type="number" min={24} max={200} required name="size" defaultValue={activeScene.gridPx} />
+            </label>
+            <label className="mini-field">X, px
+              <input className="num-input" type="number" min={-200} max={200} required name="x" defaultValue={activeScene.gridOffsetX} />
+            </label>
+            <label className="mini-field">Y, px
+              <input className="num-input" type="number" min={-200} max={200} required name="y" defaultValue={activeScene.gridOffsetY} />
+            </label>
+            <label className="mini-field">Видимость, %
+              <input className="num-input" type="number" min={0} max={100} required name="opacity" defaultValue={activeScene.gridOpacity} />
+            </label>
+          </div>
+          <span className="muted">X и Y сдвигают сетку относительно фона. При 0% линии скрыты, привязка работает.</span>
+          <button disabled={disabled}>Применить сетку</button>
+        </form>
+      )}
 
       {/* Создание новой сцены */}
       <form
@@ -545,6 +576,28 @@ export function ScenePanel({
                       ×
                     </button>
                   </div>
+
+                  <details onClick={e => e.stopPropagation()}>
+                    <summary className="muted">HP {t.hpCurrent ?? "—"}/{t.hpMax ?? "—"} · Изменить</summary>
+                    <form className="row" key={`${t.hpCurrent}/${t.hpMax}`} onSubmit={e => {
+                      e.preventDefault();
+                      if (!socket || disabled) return;
+                      const data = new FormData(e.currentTarget);
+                      void runAck(socket.timeout(4000).emitWithAck("token:update", {
+                        tokenId: t.id, hpCurrent: Number(data.get("current")), hpMax: Number(data.get("max")),
+                      }), "HP обновлены");
+                    }}>
+                      <label className="mini-field">Текущие
+                        <input type="number" className="num-input" name="current" required min={0} max={9999}
+                          defaultValue={t.hpCurrent ?? ""} />
+                      </label>
+                      <label className="mini-field">Максимум
+                        <input type="number" className="num-input" name="max" required min={1} max={9999}
+                          defaultValue={t.hpMax ?? ""} />
+                      </label>
+                      <button className="chip" disabled={disabled}>Сохранить</button>
+                    </form>
+                  </details>
 
                   {/* Привязка к трекеру боя */}
                   <div className="row" onClick={(e) => e.stopPropagation()}>

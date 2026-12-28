@@ -1,21 +1,26 @@
 import type { PoolClient } from "pg";
 import type { Server, Socket } from "socket.io";
 import { pool } from "../db/pool";
-import { applyHpChange, getHealthStatus } from "../engine/combat";
+import { roll } from "../engine/dice";
+import { applyHpChange, getHealthStatus, resolveDeathSave, tickDurations } from "../engine/combat";
 import type {
   CombatantView,
+  HpAction,
+  DeathSaves,
   CombatStateView,
   SimpleAck,
 } from "../types/combat";
-import type { ActorKind, UserRole } from "../types/dnd";
+import type { ActorData, ActorKind, UserRole } from "../types/dnd";
 import type {
   ClientToServerEvents,
+  CombatLogEntry,
   ServerToClientEvents,
   SessionUser,
   SocketData,
 } from "../types/events";
 import {
   CombatAddSchema,
+  CombatEditSchema,
   CombatHpSchema,
   CombatIdSchema,
   CombatToggleActiveSchema,
@@ -40,6 +45,45 @@ type TypedSocket = Socket<
 export const campaignRoom = (campaignId: string) => `campaign:${campaignId}`;
 export const gmRoom = (campaignId: string) => `campaign:${campaignId}:gm`;
 
+export async function recordCombatEvent(
+  client: PoolClient,
+  user: SessionUser,
+  eventType: "roll" | "hp" | "condition" | "round" | "undo" | "deathSave",
+  payload: CombatLogEntry["payload"],
+  isSecret: boolean
+): Promise<CombatLogEntry> {
+  const { rows } = await client.query<{ id: string; created_at: Date }>(
+    `INSERT INTO combat_log (campaign_id, user_id, event_type, is_secret, payload)
+     VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
+    [user.campaignId, user.id, eventType, isSecret, payload]
+  );
+  return {
+    id: rows[0].id, createdAt: rows[0].created_at.toISOString(), eventType,
+    userId: user.id, userName: user.name, isSecret, payload,
+  };
+}
+
+export function publishEvent(io: TypedServer, campaignId: string, entry: CombatLogEntry) {
+  const room = entry.isSecret ? gmRoom(campaignId) : campaignRoom(campaignId);
+  io.to(room).emit("log:new", entry);
+}
+
+type EditedActorHp = { actorId: string; hp: ActorData["hp"] };
+type ManualHp = { current: number | null; max: number | null; temp: number };
+
+export async function recordHpEdit(
+  client: PoolClient, user: SessionUser, source: string, name: string,
+  previous: ManualHp, next: ManualHp, secret: boolean
+): Promise<CombatLogEntry | undefined> {
+  if (previous.current === next.current && previous.max === next.max &&
+      previous.temp === next.temp) return;
+  const format = (hp: ManualHp) =>
+    `${hp.current ?? "—"}/${hp.max ?? "—"}${hp.temp ? " (+" + hp.temp + ")" : ""}`;
+  return recordCombatEvent(client, user, "hp", {
+    label: `${name} · ${source} · HP ${format(previous)} → ${format(next)}`,
+  }, secret);
+}
+
 const MAX_UNDO_ENTRIES = 20;
 
 type CombatRow = {
@@ -50,6 +94,8 @@ type CombatRow = {
 };
 
 type CombatantRow = {
+  death_saves: DeathSaves | null;
+  durations: Record<string, number>;
   id: string;
   actor_id: string | null;
   name: string;
@@ -70,6 +116,8 @@ type UndoInfo = {
 };
 
 type SnapshotCombatant = {
+  death_saves: DeathSaves | null;
+  durations: Record<string, number>;
   id: string;
   actor_id: string | null;
   name: string;
@@ -94,7 +142,11 @@ type SnapshotToken = {
   conditions: string[];
 };
 
+type MoveSnapshot = { move: { tokenId: string; x: number; y: number } };
+
 type CombatSnapshot = {
+  editedNameId?: string;
+  editedActorHp?: EditedActorHp;
   round: number;
   activeCombatantId: string | null;
   isActive: boolean;
@@ -144,7 +196,7 @@ async function getSortedCombatants(
   db: Queryable = pool
 ): Promise<CombatantRow[]> {
   const res = await db.query<CombatantRow>(
-    `SELECT id, actor_id, name, kind, initiative, hp_current, hp_max, hp_temp, ac, is_hidden, conditions, created_at
+    `SELECT id, actor_id, name, kind, initiative, hp_current, hp_max, hp_temp, ac, is_hidden, conditions, created_at, death_saves, durations
      FROM combatants
      WHERE combat_id = $1
      ORDER BY initiative DESC, created_at ASC, id ASC`,
@@ -176,7 +228,9 @@ async function getUndoInfo(
 export async function pushCombatUndo(
   campaignId: string,
   label: string,
-  client: PoolClient
+  client: PoolClient,
+  editedNameId?: string,
+  editedActorHp?: EditedActorHp
 ): Promise<void> {
   const combatRes = await client.query<CombatRow>(
     `SELECT id, round, active_combatant_id, is_active
@@ -205,12 +259,16 @@ export async function pushCombatUndo(
   );
 
   const snapshot: CombatSnapshot = {
+    editedNameId,
+    editedActorHp,
     round: combat.round,
     activeCombatantId: combat.active_combatant_id,
     isActive: combat.is_active,
     combatants: combatants.map((c) => ({
       id: c.id,
       actor_id: c.actor_id,
+      death_saves: c.death_saves,
+      durations: c.durations,
       name: c.name,
       kind: c.kind,
       initiative: c.initiative,
@@ -233,6 +291,15 @@ export async function pushCombatUndo(
     })),
   };
 
+  await saveUndo(campaignId, label, snapshot, client);
+}
+
+export async function saveUndo(
+  campaignId: string,
+  label: string,
+  snapshot: CombatSnapshot | MoveSnapshot,
+  client: PoolClient
+): Promise<void> {
   await client.query(
     `INSERT INTO combat_undo (campaign_id, label, snapshot)
      VALUES ($1, $2, $3::jsonb)`,
@@ -257,6 +324,8 @@ function toCombatantView(row: CombatantRow, role: UserRole): CombatantView {
   return {
     id: row.id,
     actorId: row.actor_id,
+    deathSaves: row.death_saves,
+    durations: row.durations,
     name: row.name,
     kind: row.kind,
     initiative: row.initiative,
@@ -357,12 +426,129 @@ function gmHandler(
     return;
   }
 
+  runCommand(ack, fn);
+}
+
+function runCommand(callback: ((ack: SimpleAck) => void) | undefined, fn: () => Promise<void>) {
+  const ack = typeof callback === "function" ? callback : () => {};
   void fn()
     .then(() => ack({ ok: true }))
     .catch((err) => {
       const message = err instanceof Error ? err.message : "Ошибка сервера";
       ack({ ok: false, error: message });
     });
+}
+
+// Вызывается под блокировкой боя. В автоматическом режиме один снимок делается на всю область.
+async function changeHp(
+  client: PoolClient, user: SessionUser, data: { combatantId: string; action: HpAction },
+  auto?: { secret: boolean }
+) {
+  let syncedActors = false;
+  const res = await client.query<{
+    id: string;
+    actor_id: string | null;
+    name: string;
+    kind: ActorKind;
+    hp_current: number;
+    hp_max: number;
+    hp_temp: number;
+    is_hidden: boolean;
+    conditions: string[];
+  }>(
+    `SELECT cbt.id, cbt.actor_id, cbt.name, cbt.kind, cbt.hp_current, cbt.hp_max, cbt.hp_temp,
+            cbt.is_hidden, cbt.conditions
+     FROM combatants cbt
+     JOIN combats c ON c.id = cbt.combat_id
+     WHERE cbt.id = $1 AND c.campaign_id = $2
+     FOR UPDATE OF cbt`,
+    [data.combatantId, user.campaignId]
+  );
+  const row = res.rows[0];
+  if (!row) throw new Error("Участник не найден");
+
+  const undoLabel =
+    data.action.kind === "damage"
+      ? `Урон (-${data.action.amount}) — ${row.name}`
+      : data.action.kind === "heal"
+        ? `Лечение (+${data.action.amount}) — ${row.name}`
+        : `Врем. HP (${data.action.amount}) — ${row.name}`;
+  if (!auto) await pushCombatUndo(user.campaignId, undoLabel, client);
+
+  const next = applyHpChange(
+    row.hp_current,
+    row.hp_max,
+    row.hp_temp,
+    data.action
+  );
+
+  await client.query(
+    `UPDATE combatants
+     SET hp_current = $2, hp_temp = $3
+     WHERE id = $1`,
+    [row.id, next.hpCurrent, next.hpTemp]
+  );
+  await client.query(
+    `UPDATE tokens t
+     SET hp_current = $2, hp_max = $3, hp_temp = $4
+     FROM scenes s
+     WHERE t.combatant_id = $1 AND s.id = t.scene_id AND s.campaign_id = $5`,
+    [row.id, next.hpCurrent, next.hpMax, next.hpTemp, user.campaignId]
+  );
+
+  // Для PC держим HP синхронным с листом персонажа
+  if (row.kind === "pc" && row.actor_id) {
+    const actorUpd = await client.query(
+      `UPDATE actors
+       SET data = jsonb_set(
+             data,
+             '{hp}',
+             COALESCE(data->'hp', '{}'::jsonb) || jsonb_build_object(
+               'current', $2::int,
+               'temp', $3::int
+             ),
+             true
+           ),
+           updated_at = now()
+       WHERE id = $1 AND campaign_id = $4 AND kind = 'pc'`,
+      [row.actor_id, next.hpCurrent, next.hpTemp, user.campaignId]
+    );
+    if ((actorUpd.rowCount ?? 0) > 0) syncedActors = true;
+  }
+
+  const concentration = data.action.kind === "damage" && data.action.amount > 0 &&
+    row.conditions.includes("Концентрация");
+  const event = await recordCombatEvent(client, user, "hp", {
+    label: `${auto ? "Авто · " : ""}${undoLabel} · HP ${next.hpCurrent}/${next.hpMax} · врем. ${next.hpTemp}`,
+    ...(concentration ? { concentrationDc: Math.max(10, Math.floor(data.action.amount / 2)) } : {}),
+  }, !!auto?.secret || row.is_hidden || row.kind !== "pc");
+  return { event, syncedActors };
+}
+
+export async function saveRolls(
+  client: PoolClient, user: SessionUser,
+  rolls: { payload: CombatLogEntry["payload"]; secret: boolean }[], auto: boolean
+) {
+  const entries: CombatLogEntry[] = [];
+  const changes: CombatLogEntry[] = [];
+  const pending: { combatantId: string; action: HpAction; secret: boolean }[] = [];
+  for (const { payload, secret } of rolls) {
+    const combatantId = payload.damageMeta?.targetCombatantId;
+    const spell = payload.spell;
+    const amount = spell?.amount ?? (payload.rollKind === "damage" ? payload.result?.total ?? 0 : 0);
+    if (auto && combatantId && !spell?.needsRuling && amount > 0 && amount <= 9999 && Number.isInteger(amount)) {
+      const action: HpAction = { kind: spell?.heal ? "heal" : "damage", amount };
+      pending.push({ combatantId, action, secret });
+      payload.autoApplied = true;
+    }
+    entries.push(await recordCombatEvent(client, user, "roll", payload, secret));
+  }
+  if (pending.length) await pushCombatUndo(user.campaignId, "Авто · изменение HP", client);
+  for (const { combatantId, action, secret } of pending) {
+    const { event } = await changeHp(client, user, { combatantId, action }, { secret });
+    changes.push(event);
+  }
+  return { entries, changes };
 }
 
 export function registerCombatHandlers(
@@ -413,84 +599,72 @@ export function registerCombatHandlers(
     });
   });
 
+  // Имя и AC относятся к экземпляру в бою. Лист и токен сохраняют свои имена.
+  socket.on("combat:edit", (input, callback) => {
+    gmHandler(user, callback, async () => {
+      const edit = parseInput(CombatEditSchema, input);
+      let event: CombatLogEntry | undefined;
+      let syncActor = false;
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const combat = await lockCombat(user.campaignId, client);
+        const { rows } = await client.query<CombatantRow>(
+          "SELECT * FROM combatants WHERE id = $1 AND combat_id = $2 FOR UPDATE",
+          [edit.combatantId, combat.id]
+        );
+        const row = rows[0];
+        if (!row) throw new Error("Участник не найден");
+        await pushCombatUndo(user.campaignId, `Правка — ${row.name}`, client,
+          row.name === edit.name ? undefined : row.id);
+        const hp = Math.min(row.hp_current, edit.hpMax);
+        await client.query(
+          `UPDATE combatants SET name = $2, initiative = $3, ac = $4, hp_max = $5, hp_current = $6
+           WHERE id = $1`,
+          [row.id, edit.name, edit.initiative, edit.ac, edit.hpMax, hp]
+        );
+        if (row.hp_max !== edit.hpMax) {
+          await client.query("UPDATE tokens SET hp_current = $2, hp_max = $3 WHERE combatant_id = $1",
+            [row.id, hp, edit.hpMax]);
+          if (row.actor_id && row.kind === "pc") {
+            await client.query(
+              `UPDATE actors SET data = jsonb_set(data, '{hp}',
+               (data->'hp') || jsonb_build_object('current', $2::int, 'max', $3::int)), updated_at = now()
+               WHERE id = $1 AND kind = 'pc' AND campaign_id = $4`,
+              [row.actor_id, hp, edit.hpMax, user.campaignId]
+            );
+            syncActor = true;
+          }
+          event = await recordCombatEvent(client, user, "hp", {
+            label: `${edit.name} · HP ${hp}/${edit.hpMax}`,
+          }, row.is_hidden || row.kind !== "pc");
+        }
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+      if (event) publishEvent(io, user.campaignId, event);
+      await broadcastCombatState(io, user.campaignId);
+      if (event) await notifyMapSync(user.campaignId);
+      if (syncActor) await notifyActorsSync(user.campaignId);
+    });
+  });
+
   socket.on("combat:hp", (input, callback) => {
     gmHandler(user, callback, async () => {
       const data = parseInput(CombatHpSchema, input);
       let syncedActors = false;
 
+      let event: CombatLogEntry | undefined;
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
         await lockCombat(user.campaignId, client);
 
-        const res = await client.query<{
-          id: string;
-          actor_id: string | null;
-          name: string;
-          kind: ActorKind;
-          hp_current: number;
-          hp_max: number;
-          hp_temp: number;
-        }>(
-          `SELECT cbt.id, cbt.actor_id, cbt.name, cbt.kind, cbt.hp_current, cbt.hp_max, cbt.hp_temp
-           FROM combatants cbt
-           JOIN combats c ON c.id = cbt.combat_id
-           WHERE cbt.id = $1 AND c.campaign_id = $2
-           FOR UPDATE OF cbt`,
-          [data.combatantId, user.campaignId]
-        );
-        const row = res.rows[0];
-        if (!row) throw new Error("Участник не найден");
-
-        const undoLabel =
-          data.action.kind === "damage"
-            ? `Урон (-${data.action.amount}) — ${row.name}`
-            : data.action.kind === "heal"
-              ? `Лечение (+${data.action.amount}) — ${row.name}`
-              : `Врем. HP (${data.action.amount}) — ${row.name}`;
-        await pushCombatUndo(user.campaignId, undoLabel, client);
-
-        const next = applyHpChange(
-          row.hp_current,
-          row.hp_max,
-          row.hp_temp,
-          data.action
-        );
-
-        await client.query(
-          `UPDATE combatants
-           SET hp_current = $2, hp_temp = $3
-           WHERE id = $1`,
-          [row.id, next.hpCurrent, next.hpTemp]
-        );
-        await client.query(
-          `UPDATE tokens t
-           SET hp_current = $2, hp_max = $3, hp_temp = $4
-           FROM scenes s
-           WHERE t.combatant_id = $1 AND s.id = t.scene_id AND s.campaign_id = $5`,
-          [row.id, next.hpCurrent, next.hpMax, next.hpTemp, user.campaignId]
-        );
-
-        // Для PC держим HP синхронным с листом персонажа
-        if (row.kind === "pc" && row.actor_id) {
-          const actorUpd = await client.query(
-            `UPDATE actors
-             SET data = jsonb_set(
-                   data,
-                   '{hp}',
-                   COALESCE(data->'hp', '{}'::jsonb) || jsonb_build_object(
-                     'current', $2::int,
-                     'temp', $3::int
-                   ),
-                   true
-                 ),
-                 updated_at = now()
-             WHERE id = $1 AND campaign_id = $4 AND kind = 'pc'`,
-            [row.actor_id, next.hpCurrent, next.hpTemp, user.campaignId]
-          );
-          if ((actorUpd.rowCount ?? 0) > 0) syncedActors = true;
-        }
-
+        ({ event, syncedActors } = await changeHp(client, user, data));
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
@@ -499,16 +673,76 @@ export function registerCombatHandlers(
         client.release();
       }
 
+      if (event) publishEvent(io, user.campaignId, event);
       await broadcastCombatState(io, user.campaignId);
       await notifyMapSync(user.campaignId);
       if (syncedActors) await notifyActorsSync(user.campaignId);
     });
   });
 
+  socket.on("combat:deathSave", (input, callback) => {
+    const ack = typeof callback === "function" ? callback : () => {};
+    void (async () => {
+      const { combatantId } = parseInput(CombatIdSchema, input);
+      const client = await pool.connect();
+      let event: CombatLogEntry;
+      let revived = false;
+      try {
+        await client.query("BEGIN");
+        const combat = await lockCombat(user.campaignId, client);
+        const result = await client.query<{
+          name: string; actor_id: string | null; is_hidden: boolean; death_saves: DeathSaves | null;
+        }>(
+          `SELECT c.name, c.actor_id, c.is_hidden, c.death_saves
+           FROM combatants c LEFT JOIN actors a ON c.actor_id = a.id
+           WHERE c.id = $1 AND c.combat_id = $2 AND c.hp_current = 0 AND c.kind = 'pc'
+             AND ($3 OR (NOT c.is_hidden AND a.owner_id = $4))
+           FOR UPDATE OF c`,
+          [combatantId, combat.id, user.role === "gm", user.id]
+        );
+        const row = result.rows[0];
+        if (!row) throw new Error("Спасбросок недоступен");
+        const die = roll("1d20");
+        const { saves, hp } = resolveDeathSave(row.death_saves, die.total);
+        await pushCombatUndo(user.campaignId, `Спасбросок от смерти — ${row.name}`, client);
+        await client.query("UPDATE combatants SET hp_current = $2, death_saves = $3 WHERE id = $1",
+          [combatantId, hp, saves]);
+        revived = hp > 0;
+        if (revived) {
+          await client.query("UPDATE tokens SET hp_current = 1 WHERE combatant_id = $1", [combatantId]);
+          await client.query(
+            `UPDATE actors SET data = jsonb_set(data, '{hp,current}', '1'), updated_at = now()
+             WHERE id = $1 AND campaign_id = $2 AND kind = 'pc'`,
+            [row.actor_id, user.campaignId]
+          );
+        }
+        const status = !saves ? "восстановлен 1 HP" : saves.successes === 3 ? "стабилизация"
+          : saves.failures === 3 ? "смерть" : `успехи ${saves.successes}, провалы ${saves.failures}`;
+        event = await recordCombatEvent(client, user, "deathSave", {
+          label: `${row.name} · спасбросок от смерти · ${status}`, result: die,
+        }, row.is_hidden);
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+      publishEvent(io, user.campaignId, event);
+      await broadcastCombatState(io, user.campaignId);
+      if (revived) {
+        await notifyMapSync(user.campaignId);
+        await notifyActorsSync(user.campaignId);
+      }
+      ack({ ok: true });
+    })().catch(err => ack({ ok: false, error: err.message }));
+  });
+
   socket.on("combat:toggleCondition", (input, callback) => {
     gmHandler(user, callback, async () => {
       const data = parseInput(CombatToggleConditionSchema, input);
 
+      let event: CombatLogEntry | undefined;
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -518,8 +752,10 @@ export function registerCombatHandlers(
           id: string;
           name: string;
           conditions: string[];
+          durations: Record<string, number>;
+          is_hidden: boolean;
         }>(
-          `SELECT cbt.id, cbt.name, cbt.conditions
+          `SELECT cbt.id, cbt.name, cbt.conditions, cbt.is_hidden, cbt.durations
            FROM combatants cbt
            JOIN combats c ON c.id = cbt.combat_id
            WHERE cbt.id = $1 AND c.campaign_id = $2
@@ -541,9 +777,12 @@ export function registerCombatHandlers(
           ? current.filter((c) => c !== data.condition)
           : [...current, data.condition];
 
+        const durations = new Map(Object.entries(row.durations));
+        if (!exists && data.rounds) durations.set(data.condition, data.rounds);
+        else durations.delete(data.condition);
         await client.query(
-          "UPDATE combatants SET conditions = $2::jsonb WHERE id = $1",
-          [row.id, JSON.stringify(next)]
+          "UPDATE combatants SET conditions = $2, durations = $3 WHERE id = $1",
+          [row.id, JSON.stringify(next), Object.fromEntries(durations)]
         );
         await client.query(
           `UPDATE tokens t
@@ -552,6 +791,9 @@ export function registerCombatHandlers(
            WHERE t.combatant_id = $1 AND s.id = t.scene_id AND s.campaign_id = $3`,
           [row.id, JSON.stringify(next), user.campaignId]
         );
+        event = await recordCombatEvent(client, user, "condition", {
+          label: `${row.name} · ${exists ? "снято" : "добавлено"} состояние «${data.condition}»`,
+        }, row.is_hidden);
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
@@ -560,6 +802,7 @@ export function registerCombatHandlers(
         client.release();
       }
 
+      if (event) publishEvent(io, user.campaignId, event);
       await broadcastCombatState(io, user.campaignId);
       await notifyMapSync(user.campaignId);
     });
@@ -663,14 +906,29 @@ export function registerCombatHandlers(
   });
 
   socket.on("combat:turn", (input, callback) => {
-    gmHandler(user, callback, async () => {
+    runCommand(callback, async () => {
       const data = parseInput(CombatTurnSchema, input);
+      if (user.role !== "gm" && (!data.endTurn || data.direction !== "next")) {
+        throw new Error("Игрок может только завершить свой ход");
+      }
 
+      const events: CombatLogEntry[] = [];
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
         const combat = await lockCombat(user.campaignId, client);
         const rows = await getSortedCombatants(combat.id, client);
+        if (data.endTurn) {
+          const active = rows.find(row => row.id === combat.active_combatant_id);
+          if (!combat.is_active || !active || active.id !== data.endTurn.combatantId ||
+              combat.round !== data.endTurn.round) throw new Error("Ход уже сменился или бой на паузе");
+          if (user.role !== "gm") {
+            const owner = await client.query(
+              "SELECT id FROM actors WHERE id = $1 AND campaign_id = $2 AND owner_id = $3 FOR SHARE",
+              [active.actor_id, user.campaignId, user.id]);
+            if (active.is_hidden || !owner.rowCount) throw new Error("Сейчас ход другого участника");
+          }
+        }
 
         await pushCombatUndo(
           user.campaignId,
@@ -686,6 +944,21 @@ export function registerCombatHandlers(
             (r) => r.id === combat.active_combatant_id
           );
 
+          // Раунд действия заканчивается в конце собственного хода участника.
+          const current = rows[currentIndex];
+          if (data.direction === "next" && current && Object.keys(current.durations).length) {
+            const next = tickDurations(current.conditions, current.durations);
+            await client.query("UPDATE combatants SET conditions = $2, durations = $3 WHERE id = $1",
+              [current.id, JSON.stringify(next.conditions), next.durations]);
+            if (next.conditions.length !== current.conditions.length) {
+              await client.query("UPDATE tokens SET conditions = $2 WHERE combatant_id = $1",
+                [current.id, JSON.stringify(next.conditions)]);
+              const expired = current.conditions.filter(name => !next.conditions.includes(name));
+              events.push(await recordCombatEvent(client, user, "condition", {
+                label: `${current.name} · истекли состояния — ${expired.join(", ")}`,
+              }, current.is_hidden));
+            }
+          }
           if (currentIndex === -1) {
             nextActiveId = rows[0].id;
           } else if (data.direction === "next") {
@@ -709,6 +982,9 @@ export function registerCombatHandlers(
            WHERE id = $1`,
           [combat.id, nextRound, nextActiveId, rows.length > 0]
         );
+        if (nextRound !== combat.round) {
+          events.push(await recordCombatEvent(client, user, "round", { label: `Раунд ${nextRound}` }, false));
+        }
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
@@ -717,7 +993,9 @@ export function registerCombatHandlers(
         client.release();
       }
 
+      for (const event of events) publishEvent(io, user.campaignId, event);
       await broadcastCombatState(io, user.campaignId);
+      await notifyMapSync(user.campaignId);
     });
   });
 
@@ -759,6 +1037,7 @@ export function registerCombatHandlers(
       }
 
       await broadcastCombatState(io, user.campaignId);
+      await notifyMapSync(user.campaignId);
     });
   });
 
@@ -796,6 +1075,7 @@ export function registerCombatHandlers(
     gmHandler(user, callback, async () => {
       let syncedActors = false;
 
+      let event: CombatLogEntry | undefined;
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -803,7 +1083,8 @@ export function registerCombatHandlers(
 
         const popped = await client.query<{
           id: string;
-          snapshot: CombatSnapshot;
+          label: string;
+          snapshot: CombatSnapshot | MoveSnapshot;
         }>(
           `DELETE FROM combat_undo
            WHERE id = (
@@ -812,7 +1093,7 @@ export function registerCombatHandlers(
              ORDER BY id DESC
              LIMIT 1
            )
-           RETURNING id, snapshot`,
+           RETURNING id, label, snapshot`,
           [user.campaignId]
         );
 
@@ -822,108 +1103,136 @@ export function registerCombatHandlers(
         }
 
         const snapshot = entry.snapshot;
-        const keepIds = snapshot.combatants.map((c) => c.id);
-
-        // 1. Удаляем участников, добавленных после снимка
-        await client.query(
-          `DELETE FROM combatants
-           WHERE combat_id = $1
-             AND NOT (id = ANY($2::uuid[]))`,
-          [combat.id, keepIds]
-        );
-
-        // 2. Восстанавливаем участников со старыми UUID (защищаемся от удалённых actor_id)
-        if (snapshot.combatants.length > 0) {
-          await client.query(
-            `INSERT INTO combatants
-               (id, combat_id, actor_id, name, kind, initiative, hp_current, hp_max, hp_temp, ac, is_hidden, conditions, created_at)
-             SELECT
-               x.id, $1, a.id, x.name, x.kind, x.initiative, x.hp_current, x.hp_max, x.hp_temp, x.ac, x.is_hidden,
-               COALESCE(x.conditions, '[]'::jsonb), x.created_at
-             FROM jsonb_to_recordset($2::jsonb) AS x(
-               id uuid, actor_id uuid, name text, kind text, initiative int,
-               hp_current int, hp_max int, hp_temp int, ac int, is_hidden boolean,
-               conditions jsonb, created_at timestamptz
-             )
-             LEFT JOIN actors a ON a.id = x.actor_id
-             ON CONFLICT (id) DO UPDATE SET
-               actor_id = EXCLUDED.actor_id,
-               name = EXCLUDED.name,
-               kind = EXCLUDED.kind,
-               initiative = EXCLUDED.initiative,
-               hp_current = EXCLUDED.hp_current,
-               hp_max = EXCLUDED.hp_max,
-               hp_temp = EXCLUDED.hp_temp,
-               ac = EXCLUDED.ac,
-               is_hidden = EXCLUDED.is_hidden,
-               conditions = EXCLUDED.conditions,
-               created_at = EXCLUDED.created_at`,
-            [combat.id, JSON.stringify(snapshot.combatants)]
-          );
-        }
-
-        // 3. Восстанавливаем состояние самого трекера боя
-        const restoredActiveId =
-          snapshot.activeCombatantId &&
-          keepIds.includes(snapshot.activeCombatantId)
-            ? snapshot.activeCombatantId
-            : null;
-
-        await client.query(
-          `UPDATE combats
-           SET round = $2, active_combatant_id = $3, is_active = $4
-           WHERE id = $1`,
-          [combat.id, Math.max(1, snapshot.round), restoredActiveId, snapshot.isActive]
-        );
-
-        // 4. Восстанавливаем привязки и состояние токенов
-        if (snapshot.tokens.length > 0) {
+        if ("move" in snapshot) {
+          const { tokenId, x, y } = snapshot.move;
+          // Размеры сцены или токена могли измениться с момента перемещения.
           await client.query(
             `UPDATE tokens t
-             SET combatant_id = cbt.id,
-                 hp_current = x.hp_current,
-                 hp_max = x.hp_max,
-                 hp_temp = x.hp_temp,
-                 is_hidden = x.is_hidden,
-                 conditions = COALESCE(x.conditions, '[]'::jsonb)
-             FROM jsonb_to_recordset($1::jsonb) AS x(
-               id uuid, combatant_id uuid, hp_current int, hp_max int, hp_temp int, is_hidden boolean, conditions jsonb
-             )
-             LEFT JOIN combatants cbt ON cbt.id = x.combatant_id
-             JOIN scenes s ON s.campaign_id = $2
-             WHERE t.id = x.id AND t.scene_id = s.id`,
-            [JSON.stringify(snapshot.tokens), user.campaignId]
+             SET x = greatest(0, least($2, s.width_cells - t.size_cells)),
+                 y = greatest(0, least($3, s.height_cells - t.size_cells))
+             FROM scenes s
+             WHERE t.id = $1 AND t.scene_id = s.id AND s.campaign_id = $4`,
+            [tokenId, x, y, user.campaignId]
           );
-        }
+        } else {
+          const keepIds = snapshot.combatants.map((c) => c.id);
 
-        // 5. Откатываем HP у привязанных PC-листов (если оно реально отличалось)
-        for (const c of snapshot.combatants) {
-          if (c.kind !== "pc" || !c.actor_id) continue;
-          const upd = await client.query(
-            `UPDATE actors
-             SET data = jsonb_set(
-                   data,
-                   '{hp}',
-                   COALESCE(data->'hp', '{}'::jsonb) || jsonb_build_object(
-                     'current', $2::int,
-                     'max', $3::int,
-                     'temp', $4::int
+          // 1. Удаляем участников, добавленных после снимка
+          await client.query(
+            `DELETE FROM combatants
+             WHERE combat_id = $1
+               AND NOT (id = ANY($2::uuid[]))`,
+            [combat.id, keepIds]
+          );
+
+          // 2. Восстанавливаем участников со старыми UUID (защищаемся от удалённых actor_id)
+          if (snapshot.combatants.length > 0) {
+            await client.query(
+              `INSERT INTO combatants
+                 (id, combat_id, actor_id, name, kind, initiative, hp_current, hp_max, hp_temp, ac, is_hidden, conditions, created_at, death_saves, durations)
+               SELECT
+                 x.id, $1, a.id, x.name, x.kind, x.initiative, x.hp_current, x.hp_max, x.hp_temp, x.ac, x.is_hidden,
+                 COALESCE(x.conditions, '[]'::jsonb), x.created_at, x.death_saves, COALESCE(x.durations, '{}'::jsonb)
+               FROM jsonb_to_recordset($2::jsonb) AS x(
+                 id uuid, actor_id uuid, name text, kind text, initiative int,
+                 hp_current int, hp_max int, hp_temp int, ac int, is_hidden boolean,
+                 conditions jsonb, created_at timestamptz, death_saves jsonb, durations jsonb
+               )
+               LEFT JOIN actors a ON a.id = x.actor_id
+               ON CONFLICT (id) DO UPDATE SET
+                 actor_id = EXCLUDED.actor_id,
+                 name = CASE WHEN EXCLUDED.actor_id IS NULL OR EXCLUDED.id = $3 THEN EXCLUDED.name ELSE combatants.name END,
+                 kind = EXCLUDED.kind,
+                 initiative = EXCLUDED.initiative,
+                 hp_current = EXCLUDED.hp_current,
+                 hp_max = EXCLUDED.hp_max,
+                 hp_temp = EXCLUDED.hp_temp,
+                 ac = EXCLUDED.ac,
+                 is_hidden = EXCLUDED.is_hidden,
+                 death_saves = EXCLUDED.death_saves,
+                 durations = EXCLUDED.durations,
+                 conditions = EXCLUDED.conditions,
+                 created_at = EXCLUDED.created_at`,
+              [combat.id, JSON.stringify(snapshot.combatants), snapshot.editedNameId ?? null]
+            );
+          }
+
+          // 3. Восстанавливаем состояние самого трекера боя
+          const restoredActiveId =
+            snapshot.activeCombatantId &&
+            keepIds.includes(snapshot.activeCombatantId)
+              ? snapshot.activeCombatantId
+              : null;
+
+          await client.query(
+            `UPDATE combats
+             SET round = $2, active_combatant_id = $3, is_active = $4
+             WHERE id = $1`,
+            [combat.id, Math.max(1, snapshot.round), restoredActiveId, snapshot.isActive]
+          );
+
+          // 4. Восстанавливаем привязки и состояние токенов
+          if (snapshot.tokens.length > 0) {
+            await client.query(
+              `UPDATE tokens t
+               SET combatant_id = cbt.id,
+                   hp_current = x.hp_current,
+                   hp_max = x.hp_max,
+                   hp_temp = x.hp_temp,
+                   is_hidden = x.is_hidden,
+                   conditions = COALESCE(x.conditions, '[]'::jsonb)
+               FROM jsonb_to_recordset($1::jsonb) AS x(
+                 id uuid, combatant_id uuid, hp_current int, hp_max int, hp_temp int, is_hidden boolean, conditions jsonb
+               )
+               LEFT JOIN combatants cbt ON cbt.id = x.combatant_id
+               JOIN scenes s ON s.campaign_id = $2
+               WHERE t.id = x.id AND t.scene_id = s.id`,
+              [JSON.stringify(snapshot.tokens), user.campaignId]
+            );
+          }
+
+          // У листа могло не быть участника в трекере. Остальные поля листа сохраняем.
+          if (snapshot.editedActorHp) {
+            const { actorId, hp } = snapshot.editedActorHp;
+            const result = await client.query(
+              `UPDATE actors SET data = jsonb_set(data, '{hp}', $2::jsonb), updated_at = now()
+               WHERE id = $1 AND campaign_id = $3`, [actorId, hp, user.campaignId]);
+            syncedActors = Boolean(result.rowCount);
+          }
+
+          // 5. Откатываем HP у привязанных PC-листов (если оно реально отличалось)
+          for (const c of snapshot.combatants) {
+            if (c.kind !== "pc" || !c.actor_id || c.actor_id === snapshot.editedActorHp?.actorId) continue;
+            const upd = await client.query(
+              `UPDATE actors
+               SET data = jsonb_set(
+                     data,
+                     '{hp}',
+                     COALESCE(data->'hp', '{}'::jsonb) || jsonb_build_object(
+                       'current', $2::int,
+                       'max', $3::int,
+                       'temp', $4::int
+                     ),
+                     true
                    ),
-                   true
-                 ),
-                 updated_at = now()
-             WHERE id = $1
-               AND campaign_id = $5
-               AND kind = 'pc'
-               AND (
-                 data->'hp'->>'current' IS DISTINCT FROM $2::text
-                 OR data->'hp'->>'temp' IS DISTINCT FROM $4::text
-               )`,
-            [c.actor_id, c.hp_current, c.hp_max, c.hp_temp, user.campaignId]
-          );
-          if ((upd.rowCount ?? 0) > 0) syncedActors = true;
+                   updated_at = now()
+               WHERE id = $1
+                 AND campaign_id = $5
+                 AND kind = 'pc'
+                 AND (
+                   data->'hp'->>'current' IS DISTINCT FROM $2::text
+                   OR data->'hp'->>'max' IS DISTINCT FROM $3::text
+                   OR data->'hp'->>'temp' IS DISTINCT FROM $4::text
+                 )`,
+              [c.actor_id, c.hp_current, c.hp_max, c.hp_temp, user.campaignId]
+            );
+            if ((upd.rowCount ?? 0) > 0) syncedActors = true;
+          }
         }
 
+        event = await recordCombatEvent(client, user, "undo", {
+          label: `Отмена действия «${entry.label}»`,
+        }, true);
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
@@ -932,6 +1241,7 @@ export function registerCombatHandlers(
         client.release();
       }
 
+      if (event) publishEvent(io, user.campaignId, event);
       await broadcastCombatState(io, user.campaignId);
       await notifyMapSync(user.campaignId);
       if (syncedActors) await notifyActorsSync(user.campaignId);

@@ -1,0 +1,69 @@
+.token-menu, .token-bar {
+  position: fixed;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding: 12px;
+  background: #171b28fa;
+  color: #e6e9f2;
+  border: 1px solid #404966;
+  border-radius: 14px;
+  font-size: 13px;
+  box-shadow: 0 8px 32px #0007;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.token-bar {
+  z-index: 26;
+  bottom: 14px;
+  container-type: inline-size;
+  max-height: min(55vh, calc(100vh - var(--panel-top) - 25px));
+}
+.token-bar.is-active { border-color: #54bcaa; }
+.token-bar .row, .token-menu .row { gap: 6px; }
+.token-head { padding-bottom: 8px; border-bottom: 1px solid #343b50; }
+.token-head:only-child { padding-bottom: 0; border: 0; }
+.token-title { display: grid; min-width: 0; gap: 1px; }
+.token-title strong { font-size: 15px; }
+.token-title small, .token-menu small, .token-bar small { color: #acb6d2; font-size: 12px; }
+.token-hp { color: #9de3c0; font-size: 12px; margin-inline: 5px; }
+.token-hp progress { display: block; width: 100%; min-width: 80px; height: 7px; accent-color: #57c594; }
+.token-menu {
+  z-index: 110;
+  width: min(340px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+}
+.token-menu > .row:first-child { padding-right: 30px; }
+.token-menu .token-x { position: absolute; top: 10px; right: 10px; }
+.token-menu fieldset {
+  margin: 0; padding: 10px 0 0; border: 0; border-top: 1px solid #39425b;
+  min-width: 0; display: grid; gap: 9px;
+}
+.token-menu input[type=text] { flex: 1; min-width: 100px; padding: 6px; }
+.token-menu input[type=number] {
+  width: 76px; padding: 6px; background: #10131b; border: 1px solid #37405a;
+  border-radius: 7px; font: inherit;
+}
+.token-bar .select-input { max-width: min(230px, 100%); font-size: 13px; padding: 5px 8px; }
+.token-bar .spell-card, .token-bar .spell-receipt { padding: 8px; gap: 5px; }
+.token-bar .spell-note { max-height: 60px; overflow-y: auto; }
+.token-bar .spell-book { gap: 7px; }
+.token-bar .muted, .token-bar .spell-hint { font-size: 12px; }
+.token-bar .chip[aria-expanded=true], .token-bar .chip[aria-pressed=true] { background: #4459cf; color: white; }
+.token-bar output { color: #94dfcb; }
+.token-bar .chip:hover:enabled, .token-menu .chip:hover:enabled { filter: brightness(1.3); }
+.token-weapon { border-top: 1px solid #343b50; padding-top: 7px; }
+.quick-favorites { display: flex; gap: 6px; overflow-x: auto; white-space: nowrap; }
+.spell-card .spell-star { font-size: 17px; line-height: 1; }
+.spell-card .spell-star[aria-pressed=true] { color: #ffd285; }
+@container (max-width: 430px) {
+  .token-bar .chip { font-size: 12px; padding: 5px 7px; }
+  .token-weapon strong { width: 100%; }
+  .token-bar .row .spacer { display: none; }
+  .token-bar .token-head .token-title { flex: 1 1 110px; }
+}
+@media (max-width: 600px) {
+  .token-bar { bottom: 6px; padding: 8px; }
+  .token-bar .chip, .token-menu .chip { font-size: 12px; padding: 5px 8px; }
+}

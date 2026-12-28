@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { applyHpChange, getHealthStatus } from "./combat";
+import { applyHpChange, getHealthStatus, resolveDeathSave, tickDurations } from "./combat";
 
 describe("combat hp engine", () => {
   it("урон сначала съедает временные HP, потом обычные", () => {
@@ -51,5 +51,26 @@ describe("combat hp engine", () => {
     assert.throws(() =>
       applyHpChange(10, 10, 0, { kind: "heal", amount: 2.5 })
     );
+  });
+});
+
+describe("спасброски от смерти", () => {
+  it("1 даёт два провала, 20 поднимает с 1 HP", () => {
+    assert.deepEqual(resolveDeathSave(null, 1).saves, { successes: 0, failures: 2 });
+    assert.deepEqual(resolveDeathSave({ successes: 0, failures: 2 }, 20), { hp: 1, saves: null });
+  });
+  it("10 — успех, 9 — провал, после трёх броски прекращаются", () => {
+    const stable = resolveDeathSave({ successes: 2, failures: 0 }, 10);
+    const dead = resolveDeathSave({ successes: 1, failures: 2 }, 9);
+    assert.equal(stable.saves?.successes, 3);
+    assert.equal(dead.saves?.failures, 3);
+    assert.throws(() => resolveDeathSave(stable.saves, 1));
+    assert.throws(() => resolveDeathSave(dead.saves, 20));
+  });
+});
+
+it("в конце хода истекают только временные состояния", () => {
+  assert.deepEqual(tickDurations(["А", "Б", "В"], { А: 1, Б: 2 }), {
+    conditions: ["Б", "В"], durations: { Б: 1 },
   });
 });

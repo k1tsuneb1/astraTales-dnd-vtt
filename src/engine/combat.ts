@@ -1,4 +1,4 @@
-import type { HealthStatus, HpAction } from "../types/combat";
+import type { DeathSaves, HealthStatus, HpAction } from "../types/combat";
 
 export type HpValues = {
   hpCurrent: number;
@@ -51,4 +51,25 @@ export function getHealthStatus(current: number, max: number): HealthStatus {
   if (current <= max / 2) return "bloodied";
   if (current < max) return "injured";
   return "healthy";
+}
+
+export function resolveDeathSave(current: DeathSaves | null, die: number) {
+  const { successes, failures } = current ?? { successes: 0, failures: 0 };
+  if (successes >= 3 || failures >= 3) throw new Error("Спасброски уже завершены");
+  if (die === 20) return { hp: 1, saves: null };
+  return {
+    hp: 0,
+    saves: {
+      successes: successes + (die >= 10 ? 1 : 0),
+      failures: Math.min(3, failures + (die === 1 ? 2 : die < 10 ? 1 : 0)),
+    },
+  };
+}
+
+export function tickDurations(conditions: string[], durations: Record<string, number>) {
+  const remaining = Object.entries(durations).filter(([, n]) => n > 1);
+  return {
+    conditions: conditions.filter(name => durations[name] !== 1),
+    durations: Object.fromEntries(remaining.map(([name, n]) => [name, n - 1])),
+  };
 }

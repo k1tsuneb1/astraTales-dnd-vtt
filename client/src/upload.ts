@@ -1,21 +1,16 @@
 const MAX_CLIENT_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 export async function uploadImageFile(
-  file: File,
-  userId: string
+  file: File
 ): Promise<string> {
   if (file.size === 0) throw new Error("Файл пустой");
   if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
     throw new Error("Файл больше 10 МБ");
   }
-  if (!userId || userId === "undefined") {
-    throw new Error("Не передан ID пользователя (userId пуст)");
-    }
   const res = await fetch("/api/upload", {
     method: "POST",
     headers: {
       "Content-Type": file.type || "application/octet-stream",
-      "x-user-id": userId,
     },
     body: file,
   });
@@ -37,20 +32,15 @@ export async function uploadImageFile(
 }
 
 export async function mirrorRemoteImage(
-  url: string,
-  userId: string
+  url: string
 ): Promise<string> {
   const res = await fetch("/api/upload/from-url", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "x-user-id": userId,
     },
     body: JSON.stringify({ url }),
   });
-  if (!userId || userId === "undefined") {
-    throw new Error("Не передан ID пользователя (userId пуст)");
-    }
   const data = (await res.json().catch(() => null)) as
     | { ok: true; url: string }
     | { ok: false; error?: string }

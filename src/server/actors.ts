@@ -23,12 +23,14 @@ import type {
 import {
   broadcastCombatState,
   campaignRoom,
-  gmRoom,
   lockCombat,
   pushCombatUndo,
+  recordHpEdit,
+  publishEvent,
 } from "./combat";
 import {
   ActorIdSchema,
+  ActorAssignSchema,
   ActorRestSchema,
   ActorSaveSchema,
   ActorToCombatSchema,
@@ -146,6 +148,7 @@ export function registerActorHandlers(
       const normalized = normalizeActorData(parsed.data as Partial<ActorData>);
 
       let actorId: string;
+      let hpEvent: CombatLogEntry | undefined;
       let syncedLinked = false;
 
       const client = await pool.connect();
@@ -178,12 +181,14 @@ export function registerActorHandlers(
           const existingRes = await client.query<{
             id: string;
             owner_id: string | null;
+            name: string;
             kind: ActorKind;
             is_hidden: boolean;
+            data: Partial<ActorData>;
           }>(
-            `SELECT id, owner_id, kind, is_hidden
+            `SELECT id, owner_id, name, kind, is_hidden, data
              FROM actors
-             WHERE id = $1 AND campaign_id = $2`,
+             WHERE id = $1 AND campaign_id = $2 FOR UPDATE`,
             [parsed.id, user.campaignId]
           );
           const existing = existingRes.rows[0];
@@ -200,6 +205,16 @@ export function registerActorHandlers(
               ? parsed.isHidden ?? existing.is_hidden
               : existing.is_hidden;
 
+          if (existing.data.slotRevision !== normalized.slotRevision) {
+            throw new Error("Ячейки изменились. Открой лист заново перед сохранением");
+          }
+          const previous = normalizeActorData(existing.data).hp;
+          hpEvent = await recordHpEdit(client, user, "Лист", parsed.name, previous,
+            normalized.hp, existing.is_hidden || isHidden || existing.kind !== "pc" || kind !== "pc");
+          if (hpEvent) {
+            await pushCombatUndo(user.campaignId, `HP листа — ${parsed.name}`, client,
+              undefined, { actorId: existing.id, hp: previous });
+          }
           await client.query(
             `UPDATE actors
              SET name = $2, kind = $3, is_hidden = $4, data = $5::jsonb, updated_at = now()
@@ -209,64 +224,33 @@ export function registerActorHandlers(
           actorId = existing.id;
 
           const portrait = normalized.portraitUrl || null;
-          if (kind === "pc") {
-            const cbtUpd = await client.query(
-              `UPDATE combatants cbt
-               SET name = $2,
-                   ac = $3,
-                   hp_current = $4,
-                   hp_max = $5,
-                   hp_temp = $6
-               FROM combats c
-               WHERE cbt.actor_id = $1 AND c.id = cbt.combat_id AND c.campaign_id = $7`,
-              [
-                actorId,
-                parsed.name,
-                normalized.ac,
-                normalized.hp.current,
-                normalized.hp.max,
-                normalized.hp.temp,
-                user.campaignId,
-              ]
-            );
-            const tokUpd = await client.query(
-              `UPDATE tokens t
-               SET name = $2,
-                   image_url = $3,
-                   hp_current = $4,
-                   hp_max = $5,
-                   hp_temp = $6
-               FROM scenes s
-               WHERE t.actor_id = $1 AND s.id = t.scene_id AND s.campaign_id = $7`,
-              [
-                actorId,
-                parsed.name,
-                portrait,
-                normalized.hp.current,
-                normalized.hp.max,
-                normalized.hp.temp,
-                user.campaignId,
-              ]
-            );
-            syncedLinked = (cbtUpd.rowCount ?? 0) > 0 || (tokUpd.rowCount ?? 0) > 0;
-          } else {
-            // Для шаблонов NPC/MON обновляем только AC и портрет, чтобы не сбить HP и имена копий
-            const cbtUpd = await client.query(
-              `UPDATE combatants cbt
-               SET ac = $2
-               FROM combats c
-               WHERE cbt.actor_id = $1 AND c.id = cbt.combat_id AND c.campaign_id = $3`,
-              [actorId, normalized.ac, user.campaignId]
-            );
-            const tokUpd = await client.query(
-              `UPDATE tokens t
-               SET image_url = $2
-               FROM scenes s
-               WHERE t.actor_id = $1 AND s.id = t.scene_id AND s.campaign_id = $3`,
-              [actorId, portrait, user.campaignId]
-            );
-            syncedLinked = (cbtUpd.rowCount ?? 0) > 0 || (tokUpd.rowCount ?? 0) > 0;
-          }
+          // У экземпляров шаблона сохраняем собственные HP и заданные мастером имена.
+          const hp = normalized.hp;
+          const linked = [actorId, existing.name, parsed.name, kind === "pc",
+            hp.current, hp.max, hp.temp, user.campaignId];
+          const cbtUpd = await client.query(
+            `UPDATE combatants cbt
+             SET name = linked_name(cbt.name, $2, $3),
+                 ac = $9,
+                 hp_current = CASE WHEN $4 THEN $5 ELSE cbt.hp_current END,
+                 hp_max = CASE WHEN $4 THEN $6 ELSE cbt.hp_max END,
+                 hp_temp = CASE WHEN $4 THEN $7 ELSE cbt.hp_temp END
+             FROM combats c
+             WHERE cbt.actor_id = $1 AND c.id = cbt.combat_id AND c.campaign_id = $8`,
+            [...linked, normalized.ac]
+          );
+          const tokUpd = await client.query(
+            `UPDATE tokens t
+             SET name = linked_name(t.name, $2, $3),
+                 image_url = $9,
+                 hp_current = CASE WHEN $4 THEN $5 ELSE t.hp_current END,
+                 hp_max = CASE WHEN $4 THEN $6 ELSE t.hp_max END,
+                 hp_temp = CASE WHEN $4 THEN $7 ELSE t.hp_temp END
+             FROM scenes s
+             WHERE t.actor_id = $1 AND s.id = t.scene_id AND s.campaign_id = $8`,
+            [...linked, portrait]
+          );
+          syncedLinked = Boolean(cbtUpd.rowCount || tokUpd.rowCount);
         }
 
         await client.query("COMMIT");
@@ -277,8 +261,9 @@ export function registerActorHandlers(
         client.release();
       }
 
+      if (hpEvent) publishEvent(io, user.campaignId, hpEvent);
       await broadcastActorsState(io, user.campaignId);
-      if (syncedLinked) await notifySyncedViews(user.campaignId);
+      if (syncedLinked || hpEvent) await notifySyncedViews(user.campaignId);
       ack({ ok: true, actorId });
     })().catch((err) => {
       ack({
@@ -288,23 +273,38 @@ export function registerActorHandlers(
     });
   });
 
+  socket.on("actor:assign", async (input, callback) => {
+    const ack = typeof callback === "function" ? callback : () => {};
+    try {
+      if (user.role !== "gm") throw new Error("Только мастер назначает владельцев");
+      const { actorId, ownerId } = parseInput(ActorAssignSchema, input);
+      const result = await pool.query(
+        `UPDATE actors SET owner_id = $1, updated_at = now()
+         WHERE id = $2 AND campaign_id = $3
+           AND ($1::uuid IS NULL OR EXISTS (
+             SELECT 1 FROM users WHERE id = $1 AND campaign_id = $3 AND account_id IS NOT NULL
+           ))`,
+        [ownerId, actorId, user.campaignId]
+      );
+      if (!result.rowCount) throw new Error("Лист или участник не найден");
+      await broadcastActorsState(io, user.campaignId);
+      await notifySyncedViews(user.campaignId);
+      ack({ ok: true });
+    } catch (err) {
+      ack({ ok: false, error: err instanceof Error ? err.message : "Ошибка смены владельца" });
+    }
+  });
+
   socket.on("actor:delete", (input, callback) => {
     const ack = typeof callback === "function" ? callback : () => {};
 
     void (async () => {
       const { actorId } = parseInput(ActorIdSchema, input);
-      const existingRes = await pool.query<{ id: string; owner_id: string | null }>(
-        "SELECT id, owner_id FROM actors WHERE id = $1 AND campaign_id = $2",
-        [actorId, user.campaignId]
+      const deleted = await pool.query(
+        "DELETE FROM actors WHERE id = $1 AND campaign_id = $2 AND ($3 OR owner_id = $4)",
+        [actorId, user.campaignId, user.role === "gm", user.id]
       );
-      const existing = existingRes.rows[0];
-      if (!existing) throw new Error("Лист не найден");
-
-      if (user.role !== "gm" && existing.owner_id !== user.id) {
-        throw new Error("Нет прав на удаление этого листа");
-      }
-
-      await pool.query("DELETE FROM actors WHERE id = $1", [existing.id]);
+      if (!deleted.rowCount) throw new Error("Лист не найден или нет прав на удаление");
       await broadcastActorsState(io, user.campaignId);
       await notifySyncedViews(user.campaignId);
       ack({ ok: true });
@@ -327,7 +327,6 @@ export function registerActorHandlers(
       let rollTotal: number | undefined;
       let healed: number | undefined;
       let logEntry: CombatLogEntry | null = null;
-      let logSecret = false;
       let syncedLinked = false;
 
       try {
@@ -378,7 +377,7 @@ export function registerActorHandlers(
           rollTotal = rollResult.total;
           message = `Кость хитов (${expr}): выпало ${rollResult.total}, восстановлено ${spent.healed} HP`;
 
-          logSecret = row.is_hidden;
+          const logSecret = row.is_hidden || row.kind !== "pc";
           const payload = {
             label: `${row.name} — Кость хитов (+${spent.healed} HP)`,
             result: rollResult,
@@ -400,6 +399,10 @@ export function registerActorHandlers(
           };
         }
 
+        if (parsed.kind === "long") {
+          logEntry = await recordHpEdit(client, user, "Длинный отдых", row.name,
+            currentData.hp, nextData.hp, row.is_hidden || row.kind !== "pc") ?? null;
+        }
         await client.query(
           "UPDATE actors SET data = $2::jsonb, updated_at = now() WHERE id = $1",
           [row.id, JSON.stringify(nextData)]
@@ -444,12 +447,7 @@ export function registerActorHandlers(
         client.release();
       }
 
-      if (logEntry) {
-        const target = logSecret
-          ? gmRoom(user.campaignId)
-          : campaignRoom(user.campaignId);
-        io.to(target).emit("log:new", logEntry);
-      }
+      if (logEntry) publishEvent(io, user.campaignId, logEntry);
 
       await broadcastActorsState(io, user.campaignId);
       if (syncedLinked) await notifySyncedViews(user.campaignId);
@@ -505,12 +503,13 @@ export function registerActorHandlers(
 
         let firstInsertedId: string | null = null;
 
+        const groupInit = parsed.initiativeMode === "group" ? roll(initExpr).total : null;
         for (let i = 1; i <= count; i++) {
           const combatantName = count > 1 ? `${actor.name} ${i}` : actor.name;
           const init =
             parsed.initiativeMode === "roll"
               ? roll(initExpr).total
-              : parsed.initiative ?? 10;
+              : groupInit ?? parsed.initiative ?? 10;
 
           const inserted = await client.query<{ id: string }>(
             `INSERT INTO combatants
